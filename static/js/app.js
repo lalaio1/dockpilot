@@ -365,6 +365,67 @@ window.DockPilot = {
   openPalette: () => toggleCommandPalette({ navigate }),
 };
 
+/* --------------------------------------------------------------------------
+   Eventos do Docker em tempo real (SSE) com debounce e reconexão
+   -------------------------------------------------------------------------- */
+let dockerEventsAbort = null;
+let dockerEventsTimer = null;
+let dockerRefreshTimer = null;
+let dockerEventsRetry = 1500;
+
+function scheduleDockerRefresh() {
+  if (dockerRefreshTimer) clearTimeout(dockerRefreshTimer);
+  dockerRefreshTimer = setTimeout(async () => {
+    dockerRefreshTimer = null;
+    if (document.hidden || hasOpenOverlay()) return;
+    try {
+      await refreshChrome();
+      lastAutoRefresh = Date.now();
+      const page = appState.currentPage;
+      if (page?.silentRefresh) await page.silentRefresh();
+      else if (currentHandle?.refresh) await currentHandle.refresh();
+    } catch { /* o auto-refresh periódico continua como fallback */ }
+  }, 400);
+}
+
+function scheduleDockerEventsReconnect() {
+  if (dockerEventsTimer || document.hidden) return;
+  dockerEventsTimer = setTimeout(() => {
+    dockerEventsTimer = null;
+    connectDockerEvents();
+  }, dockerEventsRetry);
+  dockerEventsRetry = Math.min(10000, dockerEventsRetry + 1500);
+}
+
+async function connectDockerEvents() {
+  if (dockerEventsAbort) return;
+  const controller = new AbortController();
+  dockerEventsAbort = controller;
+  const startedAt = Date.now();
+  try {
+    await api.streamSse(api.system.eventsStreamUrl(), {
+      signal: controller.signal,
+      onEvent: ({ event }) => {
+        if (event === "docker") scheduleDockerRefresh();
+      },
+    });
+    if (Date.now() - startedAt >= 5000) dockerEventsRetry = 1500;
+  } catch (error) {
+    if (error?.name === "AbortError") return;
+    if (error?.status === 401 || error?.status === 403) return;
+  } finally {
+    if (dockerEventsAbort === controller) dockerEventsAbort = null;
+  }
+  scheduleDockerEventsReconnect();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !dockerEventsAbort && !dockerEventsTimer) {
+    dockerEventsRetry = 1500;
+    connectDockerEvents();
+  }
+});
+
 /* Auto-refresh de páginas que oferecem silentRefresh */
 setInterval(async () => {
   const interval = Number(appState.settings?.refresh_interval || 0);
@@ -410,3 +471,4 @@ async function boot() {
 }
 
 boot();
+connectDockerEvents();

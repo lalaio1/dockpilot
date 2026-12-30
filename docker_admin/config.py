@@ -13,6 +13,7 @@ TEMPLATES_DIR = BASE_DIR / "templates"
 DATA_DIR = Path(os.environ.get("DOCKPILOT_DATA_DIR", str(BASE_DIR / "data"))).expanduser()
 PROFILES_FILE = DATA_DIR / "profiles.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+AUDIT_FILE = DATA_DIR / "audit.jsonl"
 
 DOCKER_BIN = os.environ.get("DOCKPILOT_DOCKER_BIN", "docker")
 

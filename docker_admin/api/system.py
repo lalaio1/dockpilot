@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 from .. import config
+from ..audit import audit_log
 from ..docker_client import DockerError, _parse_size
 from ..models import AppSettings, CleanupPayload, RestorePayload
 from ..runtime import docker, profiles, settings_store
@@ -50,6 +51,28 @@ def get_settings() -> AppSettings:
 @router.put("/settings", response_model=AppSettings)
 def put_settings(payload: AppSettings) -> AppSettings:
     return settings_store.save(payload)
+
+
+@router.get("/audit")
+def list_audit(limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:
+    entries, total = audit_log.list(limit=limit)
+    current = settings_store.load()
+    return {
+        "entries": entries,
+        "total": total,
+        "enabled": bool(current.audit_enabled),
+        "max_entries": int(current.audit_max_entries),
+    }
+
+
+@router.delete("/audit")
+def clear_audit() -> dict[str, Any]:
+    removed = audit_log.clear()
+    return {
+        "ok": True,
+        "removed": int(removed),
+        "message": "Registro de auditoria limpo.",
+    }
 
 
 @router.get("/stats")

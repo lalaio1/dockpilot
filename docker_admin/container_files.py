@@ -20,18 +20,19 @@ from .runtime import docker
 logger = logging.getLogger("dockpilot.files")
 
 MAX_PATH_LENGTH = 4096
-MAX_PREVIEW_BYTES = 256 * 1024
-MAX_LIST_ENTRIES = 2000
-MAX_LIST_OUTPUT = 8 * 1024 * 1024
-MAX_UPLOAD_BYTES = 8 * 1024 * 1024
-MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
-MAX_ARCHIVE_SELECTION = 50
-MAX_ARCHIVE_ENTRIES = 1000
-MAX_ARCHIVE_FILES = 500
-MAX_ARCHIVE_DEPTH = 32
-MAX_ARCHIVE_FILE_BYTES = 32 * 1024 * 1024
-MAX_ARCHIVE_TOTAL_BYTES = 64 * 1024 * 1024
-MAX_WALK_OUTPUT = 8 * 1024 * 1024
+MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+MAX_WRITE_BYTES = 2 * 1024 * 1024
+MAX_LIST_ENTRIES = 5000
+MAX_LIST_OUTPUT = 16 * 1024 * 1024
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_SELECTION = 100
+MAX_ARCHIVE_ENTRIES = 5000
+MAX_ARCHIVE_FILES = 2000
+MAX_ARCHIVE_DEPTH = 64
+MAX_ARCHIVE_FILE_BYTES = 128 * 1024 * 1024
+MAX_ARCHIVE_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_WALK_OUTPUT = 16 * 1024 * 1024
 MAX_UPLOAD_FILENAME_BYTES = 255
 
 _TIMEOUT_LIST = 30.0
@@ -40,6 +41,7 @@ _TIMEOUT_STAT = 20.0
 _TIMEOUT_WALK = 60.0
 _TIMEOUT_TRANSFER = 300.0
 _TIMEOUT_UPLOAD = 300.0
+_TIMEOUT_WRITE = 60.0
 _TIMEOUT_ARCHIVE_FILE = 120.0
 
 _FORBIDDEN_ARCHIVE_ROOTS = ("/proc", "/sys", "/dev")
@@ -184,6 +186,41 @@ if [ ! -d "$root" ]; then exit 23; fi
 if [ ! -r "$root" ] || [ ! -x "$root" ]; then exit 18; fi
 list_dir "$root" "" 1
 exit 0
+'''
+
+_WRITE_SCRIPT = r'''
+p=$1
+expected=$2
+tmpname=$3
+case "$p" in
+  */*) d=${p%/*}; [ -n "$d" ] || d=/ ;;
+  *) exit 26 ;;
+esac
+if [ -L "$p" ]; then exit 19; fi
+if [ ! -e "$p" ]; then exit 17; fi
+if [ -d "$p" ]; then exit 20; fi
+if [ ! -f "$p" ]; then exit 21; fi
+if [ ! -w "$p" ]; then exit 25; fi
+if [ ! -d "$d" ] || [ ! -w "$d" ] || [ ! -x "$d" ]; then exit 25; fi
+if [ "$d" = "/" ]; then tmp=/$tmpname; else tmp=$d/$tmpname; fi
+if [ -e "$tmp" ] || [ -L "$tmp" ]; then exit 25; fi
+mode=$(stat -c %a "$p" 2>/dev/null || true)
+owner=$(stat -c '%u:%g' "$p" 2>/dev/null || true)
+cleanup() { rm -f "$tmp" 2>/dev/null || true; }
+trap cleanup EXIT HUP INT TERM
+cat > "$tmp" || exit 25
+actual=$(wc -c < "$tmp" 2>/dev/null || true)
+case "$actual" in ''|*[!0-9]*) exit 28;; esac
+if [ "$actual" != "$expected" ]; then exit 27; fi
+if [ -n "$mode" ]; then chmod "$mode" "$tmp" 2>/dev/null || true; fi
+if [ -n "$owner" ]; then chown "$owner" "$tmp" 2>/dev/null || true; fi
+if [ -L "$p" ]; then exit 19; fi
+if [ -d "$p" ]; then exit 20; fi
+mv -f "$tmp" "$p" || exit 25
+trap - 0 1 2 15 2>/dev/null || true
+mtime=$(stat -c %Y "$p" 2>/dev/null || true)
+case "$mtime" in ''|*[!0-9]*) mtime=0;; esac
+printf 'OK\000%s\000%s\000' "$actual" "$mtime"
 '''
 
 _UPLOAD_SCRIPT = r'''
@@ -690,6 +727,16 @@ def _raise_exec_error(result: ExecResult) -> None:
             400,
             "Tente enviar o arquivo novamente.",
         ),
+        27: (
+            "O conteúdo enviado ficou incompleto. Tente novamente.",
+            400,
+            "",
+        ),
+        28: (
+            "Não foi possível salvar o arquivo no container.",
+            502,
+            "Verifique as permissões e o espaço disponível no container.",
+        ),
     }
     if code in messages:
         message, status, hint = messages[code]
@@ -927,16 +974,33 @@ def preview_file(name: str, path: str) -> dict[str, Any]:
     chunk = body[:MAX_PREVIEW_BYTES]
     binary = is_binary(chunk)
     message = ""
+    utf8_valid = True
     if binary:
         content = ""
         message = "O arquivo parece ser binário e não pode ser exibido como texto."
     else:
-        content = chunk.decode("utf-8", errors="replace")
+        try:
+            content = chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            utf8_valid = False
+            content = chunk.decode("utf-8", errors="replace")
         if truncated:
             message = (
                 f"Pré-visualização limitada aos primeiros {_limit_label(MAX_PREVIEW_BYTES)} "
                 "do arquivo."
             )
+        elif not utf8_valid:
+            message = (
+                "O arquivo contém bytes inválidos em UTF-8; a edição está desabilitada."
+            )
+    editable = (
+        not binary
+        and not truncated
+        and utf8_valid
+        and "\x00" not in content
+        and size <= MAX_WRITE_BYTES
+        and len(chunk) == size
+    )
     return {
         "container": name,
         "path": normalized,
@@ -945,9 +1009,85 @@ def preview_file(name: str, path: str) -> dict[str, Any]:
         "mtime": mtime,
         "truncated": truncated,
         "binary": binary,
+        "editable": editable,
         "content": content,
         "limit": MAX_PREVIEW_BYTES,
         "message": message,
+    }
+
+
+def write_text_file(name: str, path: str, content: str) -> dict[str, Any]:
+    name = validate_container_name(name)
+    require_running_container(name)
+    normalized = normalize_container_path(path, allow_root=False)
+    if not isinstance(content, str):
+        raise DockerError("Conteúdo inválido.", status_code=400)
+    if "\x00" in content:
+        raise DockerError(
+            "O conteúdo contém caracteres inválidos (byte nulo).",
+            status_code=400,
+        )
+    try:
+        data = content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DockerError("O conteúdo enviado não é um texto UTF-8 válido.", status_code=400) from exc
+    if len(data) > MAX_WRITE_BYTES:
+        raise DockerError(
+            f"Arquivo grande demais para edição (limite de {_limit_label(MAX_WRITE_BYTES)}).",
+            status_code=413,
+            hint="Edite arquivos maiores usando o terminal do container.",
+        )
+    tmp_name = f".dockpilot-edit-{secrets.token_hex(12)}.tmp"
+    proc = _spawn_exec(
+        name,
+        _WRITE_SCRIPT,
+        [normalized, str(len(data)), tmp_name],
+        interactive=True,
+        stdin=subprocess.PIPE,
+    )
+    stream = _ProcessStream(proc)
+    try:
+        stdin = proc.stdin
+        if stdin is None:
+            raise DockerError(
+                "Não foi possível gravar o arquivo no container.",
+                status_code=502,
+            )
+        try:
+            stdin.write(data)
+            stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        try:
+            stdin.close()
+        except Exception:
+            pass
+        result = stream.finish(_TIMEOUT_WRITE, 4096)
+    finally:
+        stream.close()
+    if result.returncode != 0:
+        _raise_exec_error(result)
+    if not result.stdout.startswith(b"OK\0"):
+        raise DockerError(
+            "Resposta inválida ao salvar o arquivo no container.",
+            status_code=502,
+        )
+    fields = result.stdout.split(b"\0")
+    size = _parse_nonneg_int(fields[1]) if len(fields) > 1 else -1
+    mtime = _parse_nonneg_int(fields[2]) if len(fields) > 2 else -1
+    if size < 0:
+        size = len(data)
+    if mtime < 0:
+        mtime = 0
+    filename = basename(normalized)
+    return {
+        "ok": True,
+        "container": name,
+        "path": normalized,
+        "name": filename,
+        "size": size,
+        "mtime": mtime,
+        "message": f"Arquivo '{filename}' salvo com sucesso.",
     }
 
 

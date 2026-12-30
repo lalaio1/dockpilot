@@ -187,6 +187,8 @@ class AppSettings(BaseModel):
     terminal_scrollback: int = Field(default=5000, ge=500, le=100000)
     accent: Literal["amber", "blue", "emerald", "violet", "rose", "cyan"] = "amber"
     monitor_interval: int = Field(default=5, ge=2, le=30)
+    audit_enabled: bool = True
+    audit_max_entries: int = Field(default=1000, ge=1, le=10000)
 
     @field_validator("default_shell", mode="before")
     @classmethod

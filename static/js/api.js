@@ -150,6 +150,120 @@ async function downloadBlob(path, fallbackName, { method = "GET", body, headers 
   return meta;
 }
 
+async function streamSse(path, { signal, onEvent, headers = {} } = {}) {
+  let response;
+  try {
+    response = await fetch(path, {
+      headers: { Accept: "text/event-stream", ...headers },
+      cache: "no-store",
+      signal,
+    });
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    throw new ApiError("Não foi possível conectar ao servidor do DockPilot.", {
+      status: 0,
+      hint: "Verifique se o aplicativo ainda está em execução e tente novamente.",
+    });
+  }
+  if (!response.ok) {
+    let data = null;
+    try {
+      const text = await response.text();
+      if (text) {
+        try { data = JSON.parse(text); } catch { data = null; }
+      }
+    } catch { data = null; }
+    if (response.status === 401 && data?.auth_required && !redirectingToLogin) {
+      redirectingToLogin = true;
+      window.location.assign("/login");
+    }
+    let message = data?.detail;
+    if (!message) {
+      if (response.status === 404) message = "Recurso não encontrado.";
+      else if (response.status === 500) message = "Erro interno no servidor DockPilot.";
+      else message = `A requisição falhou (HTTP ${response.status}).`;
+    }
+    if (typeof message !== "string") message = JSON.stringify(message);
+    throw new ApiError(message, {
+      status: response.status,
+      hint: data?.hint || "",
+      details: data?.docker_error || "",
+      data,
+    });
+  }
+  if (!response.body) {
+    throw new ApiError("Streaming não suportado pelo navegador.", { status: response.status });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let eventName = "message";
+  let dataLines = [];
+
+  const dispatch = () => {
+    if (!dataLines.length) {
+      eventName = "message";
+      return;
+    }
+    const raw = dataLines.join("\n");
+    let data = raw;
+    try { data = JSON.parse(raw); } catch { data = raw; }
+    const currentEvent = eventName;
+    eventName = "message";
+    dataLines = [];
+    try {
+      onEvent?.({ event: currentEvent, data });
+    } catch (error) {
+      console.error("Erro ao processar evento do stream:", error);
+    }
+  };
+
+  const handleLine = (line) => {
+    if (line === "") {
+      dispatch();
+      return;
+    }
+    if (line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") eventName = value || "message";
+    else if (field === "data") dataLines.push(value);
+  };
+
+  try {
+    while (true) {
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        if (error?.name === "AbortError") throw error;
+        throw new ApiError("Conexão com o stream interrompida.", { status: 0 });
+      }
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let index;
+      while ((index = buffer.indexOf("\n")) >= 0) {
+        let line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        handleLine(line);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer) {
+      const line = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+      handleLine(line);
+    }
+    dispatch();
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return { status: response.status };
+}
+
 const enc = encodeURIComponent;
 
 function qs(params = {}) {
@@ -163,6 +277,7 @@ function qs(params = {}) {
 
 export const api = {
   request,
+  streamSse,
 
   auth: {
     status: () => request("/api/auth/status"),
@@ -179,6 +294,9 @@ export const api = {
     backup: () => request("/api/system/backup"),
     downloadBackup: () => downloadFile("/api/system/backup", "dockpilot-backup.json"),
     restore: (payload) => request("/api/system/restore", { method: "POST", body: payload }),
+    audit: (limit = 200) => request(`/api/system/audit${qs({ limit })}`),
+    clearAudit: () => request("/api/system/audit", { method: "DELETE" }),
+    eventsStreamUrl: () => "/api/system/events/stream",
   },
 
   containers: {
@@ -194,6 +312,8 @@ export const api = {
     action: (name, action) => request(`/api/containers/${enc(name)}/action/${enc(action)}`, { method: "POST" }),
     logs: (name, { tail = 200, timestamps = false } = {}) =>
       request(`/api/containers/${enc(name)}/logs${qs({ tail, timestamps })}`),
+    logsStreamUrl: (name, { tail = 200, timestamps = false } = {}) =>
+      `/api/containers/${enc(name)}/logs/stream${qs({ tail, timestamps })}`,
     exec: (name, payload) => request(`/api/containers/${enc(name)}/exec`, { method: "POST", body: payload }),
     openHostTerminal: (name, payload = {}) =>
       request(`/api/containers/${enc(name)}/open-terminal`, { method: "POST", body: payload }),
@@ -207,6 +327,11 @@ export const api = {
     files: (name, path = "/") => request(`/api/containers/${enc(name)}/files${qs({ path })}`),
     previewFile: (name, path) =>
       request(`/api/containers/${enc(name)}/files/preview${qs({ path })}`),
+    saveFile: (name, path, content) =>
+      request(`/api/containers/${enc(name)}/files/content`, {
+        method: "PUT",
+        body: { path, content },
+      }),
     downloadFile: (name, path, fallbackName = "arquivo") =>
       downloadBlob(`/api/containers/${enc(name)}/files/download${qs({ path })}`, fallbackName),
     downloadArchive: (name, paths) =>

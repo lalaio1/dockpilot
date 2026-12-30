@@ -948,19 +948,30 @@ def test_preview_text_empty_binary_and_truncated(fake_docker):
     assert data["path"] == "/app/texto.txt"
     assert data["limit"] == cf.MAX_PREVIEW_BYTES
     assert data["message"] == ""
+    assert data["editable"] is True
 
     fake_docker.write("/app/vazio.txt", b"")
     empty = cf.preview_file("app", "/app/vazio.txt")
     assert empty["content"] == ""
     assert empty["binary"] is False
     assert empty["truncated"] is False
+    assert empty["editable"] is True
 
     fake_docker.write("/app/bin.dat", b"abc\x00def")
     binary = cf.preview_file("app", "/app/bin.dat")
     assert binary["binary"] is True
     assert binary["content"] == ""
     assert binary["truncated"] is False
+    assert binary["editable"] is False
     assert "binário" in binary["message"]
+
+    fake_docker.write("/app/invalido.txt", b"a" * 100 + b"\xff\n")
+    invalid_utf8 = cf.preview_file("app", "/app/invalido.txt")
+    assert invalid_utf8["binary"] is False
+    assert invalid_utf8["truncated"] is False
+    assert invalid_utf8["editable"] is False
+    assert "UTF-8" in invalid_utf8["message"]
+    assert "\ufffd" in invalid_utf8["content"]
 
     big = b"a" * (cf.MAX_PREVIEW_BYTES + 120)
     fake_docker.write("/app/grande.txt", big)
@@ -971,7 +982,8 @@ def test_preview_text_empty_binary_and_truncated(fake_docker):
     assert truncated["content"] == "a" * cf.MAX_PREVIEW_BYTES
     assert truncated["size"] == len(big)
     assert "Pré-visualização limitada" in truncated["message"]
-    assert "256 KB" in truncated["message"]
+    assert "2 MB" in truncated["message"]
+    assert truncated["editable"] is False
 
 
 def test_preview_exact_limit_is_not_truncated(fake_docker):
@@ -979,6 +991,7 @@ def test_preview_exact_limit_is_not_truncated(fake_docker):
     fake_docker.write("/app/exato.txt", content)
     data = cf.preview_file("app", "/app/exato.txt")
     assert data["truncated"] is False
+    assert data["editable"] is True
     assert len(data["content"]) == cf.MAX_PREVIEW_BYTES
 
 
@@ -1008,6 +1021,91 @@ def test_preview_errors(fake_docker):
         with pytest.raises(DockerError) as exc:
             cf.preview_file("app", "/app/tubo")
         assert exc.value.status_code == 400
+
+
+def test_write_text_file_success_and_preserves_mode(fake_docker):
+    target = fake_docker.write("/app/config.txt", "antigo", mtime=1700000000)
+    target.chmod(0o640)
+    content = "novo conteúdo ç\nlinha 2\n"
+    result = cf.write_text_file("app", "/app//config.txt", content)
+    assert result["ok"] is True
+    assert result["container"] == "app"
+    assert result["path"] == "/app/config.txt"
+    assert result["name"] == "config.txt"
+    assert result["size"] == len(content.encode("utf-8"))
+    assert result["mtime"] > 0
+    assert result["message"] == "Arquivo 'config.txt' salvo com sucesso."
+    assert target.read_text(encoding="utf-8") == content
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    leftovers = [
+        p.name for p in target.parent.iterdir() if p.name.startswith(".dockpilot-edit-")
+    ]
+    assert leftovers == []
+
+    fake_docker.write("/app/vazio.txt", "algo")
+    empty_result = cf.write_text_file("app", "/app/vazio.txt", "")
+    assert empty_result["size"] == 0
+    assert fake_docker.host_path("/app/vazio.txt").read_bytes() == b""
+
+
+def test_write_text_file_validation_and_errors(fake_docker):
+    fake_docker.write("/app/file.txt", "original")
+    fake_docker.mkdir("/app/dir")
+    fake_docker.symlink("/app/link", "file.txt")
+
+    with pytest.raises(DockerError) as exc:
+        cf.write_text_file("app", "/app/missing.txt", "x")
+    assert exc.value.status_code == 404
+
+    with pytest.raises(DockerError) as exc:
+        cf.write_text_file("app", "/app/dir", "x")
+    assert exc.value.status_code == 400
+    assert "diretório" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.write_text_file("app", "/app/link", "x")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    for bad_path in ("/", "relativo", "../etc/passwd"):
+        with pytest.raises(DockerError) as exc:
+            cf.write_text_file("app", bad_path, "x")
+        assert exc.value.status_code == 400, bad_path
+
+    with pytest.raises(DockerError) as exc:
+        cf.write_text_file("app", "/app/file.txt", "a\x00b")
+    assert exc.value.status_code == 400
+    assert "nulo" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.write_text_file("app", "/app/file.txt", "a" * (cf.MAX_WRITE_BYTES + 1))
+    assert exc.value.status_code == 413
+    assert "2 MB" in exc.value.message
+
+    for name, status in (("stopped", 409), ("paused", 409), ("missing", 404)):
+        with pytest.raises(DockerError) as exc:
+            cf.write_text_file(name, "/app/file.txt", "x")
+        assert exc.value.status_code == status, name
+
+    assert fake_docker.host_path("/app/file.txt").read_text(encoding="utf-8") == "original"
+    leftovers = [
+        p.name for p in fake_docker.host_path("/app").iterdir() if p.name.startswith(".dockpilot-edit-")
+    ]
+    assert leftovers == []
+
+
+def test_file_content_payload_model_validates():
+    payload = files_api.FileContentPayload(path="/app//dir/../x.txt", content="abc")
+    assert payload.path == "/app/x.txt"
+    assert payload.content == "abc"
+
+    for bad in (
+        {"path": "/", "content": ""},
+        {"path": "relativo", "content": ""},
+        {"path": "/app/x.txt", "content": "a\x00b"},
+    ):
+        with pytest.raises(ValidationError):
+            files_api.FileContentPayload(**bad)
 
 
 def test_download_info_and_stream_chunks(fake_docker):
@@ -1560,7 +1658,7 @@ def test_upload_api_requires_content_length_and_limits(fake_docker, monkeypatch)
             _upload_raw([], headers={"content-length": str(cf.MAX_UPLOAD_BYTES + 1)})
         )
     assert exc.value.status_code == 413
-    assert "8 MB" in exc.value.message
+    assert "64 MB" in exc.value.message
 
 
 def test_upload_api_stream_mismatch_and_cleanup(fake_docker):
@@ -1624,6 +1722,83 @@ def test_upload_api_stream_matches_declared_chunks(fake_docker):
     assert result["ok"] is True
     assert result["size"] == 6
     assert fake_docker.host_path("/app/fatias.txt").read_bytes() == b"abcdef"
+
+
+def test_http_save_file_content_success_and_errors(client, fake_docker):
+    target = fake_docker.write("/app/nota.txt", "antiga", mtime=1700000000)
+    response = client.put(
+        "/api/containers/app/files/content",
+        json={"path": "/app/nota.txt", "content": "nova ação\n"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["path"] == "/app/nota.txt"
+    assert body["name"] == "nota.txt"
+    assert body["size"] == len("nova ação\n".encode("utf-8"))
+    assert body["mtime"] > 0
+    assert int(target.stat().st_mtime) == body["mtime"]
+    assert target.read_text(encoding="utf-8") == "nova ação\n"
+
+    preview = client.get(
+        "/api/containers/app/files/preview", params={"path": "/app/nota.txt"}
+    )
+    assert preview.status_code == 200
+    assert preview.json()["content"] == "nova ação\n"
+    assert preview.json()["editable"] is True
+
+    fake_docker.write("/app/dir/x.txt", "x")
+    fake_docker.symlink("/app/link", "nota.txt")
+    cases = [
+        ("app", {"path": "/app/missing.txt", "content": "x"}, 404),
+        ("app", {"path": "/app/dir", "content": "x"}, 400),
+        ("app", {"path": "/app/link", "content": "x"}, 400),
+        ("app", {"path": "/", "content": "x"}, 422),
+        ("app", {"path": "relativo", "content": "x"}, 422),
+        ("app", {"path": "/app/nota.txt", "content": "a\x00b"}, 422),
+        ("stopped", {"path": "/app/nota.txt", "content": "x"}, 409),
+        ("paused", {"path": "/app/nota.txt", "content": "x"}, 409),
+        ("missing", {"path": "/app/nota.txt", "content": "x"}, 404),
+    ]
+    for name, payload, status in cases:
+        bad = client.put(f"/api/containers/{name}/files/content", json=payload)
+        assert bad.status_code == status, (name, payload)
+
+    too_big = client.put(
+        "/api/containers/app/files/content",
+        json={"path": "/app/nota.txt", "content": "a" * (cf.MAX_WRITE_BYTES + 1)},
+    )
+    assert too_big.status_code == 413
+    assert "2 MB" in too_big.json()["detail"]
+    assert target.read_text(encoding="utf-8") == "nova ação\n"
+
+
+def test_files_content_route_body_limit_and_fallback(fake_docker, monkeypatch):
+    fake_docker.write("/app/nota.txt", "x")
+    monkeypatch.setattr("docker_admin.main.MAX_FILE_CONTENT_BODY", 2048)
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        too_big = client.put(
+            "/api/containers/app/files/content",
+            json={"path": "/app/nota.txt", "content": "a" * 3000},
+        )
+        assert too_big.status_code == 413
+        assert "muito grande" in too_big.json()["detail"]
+        assert fake_docker.host_path("/app/nota.txt").read_text(encoding="utf-8") == "x"
+
+        ok = client.put(
+            "/api/containers/app/files/content",
+            json={"path": "/app/nota.txt", "content": "ok"},
+        )
+        assert ok.status_code == 200
+
+        huge = b"a" * (1024 * 1024 + 1)
+        global_limit = client.put(
+            "/api/containers/app/files/archive",
+            content=huge,
+            headers={"content-type": "application/json"},
+        )
+        assert global_limit.status_code == 413
 
 
 def test_http_files_routes_and_download_headers(client, fake_docker):
@@ -1810,6 +1985,7 @@ def test_openapi_lists_files_routes():
         "/api/containers/{name}/files/download": {"get"},
         "/api/containers/{name}/files/archive": {"post"},
         "/api/containers/{name}/files/upload": {"post"},
+        "/api/containers/{name}/files/content": {"put"},
     }
     for route, methods in expected.items():
         assert route in paths, route
@@ -1834,9 +2010,16 @@ def test_frontend_files_component_ux_and_safety_markers():
         "autofocus",
         "captureTreeFocus",
         "restoreTreeFocus",
-        "MAX_UPLOAD_BYTES = 8 * 1024 * 1024",
-        "MAX_SELECTION = 50",
-        "MAX_LIST_ENTRIES = 2000",
+        "MAX_UPLOAD_BYTES = 64 * 1024 * 1024",
+        "MAX_SELECTION = 100",
+        "MAX_LIST_ENTRIES = 5000",
+        "MAX_EDIT_BYTES = 2 * 1024 * 1024",
+        "data-preview-edit",
+        "data-preview-cancel-edit",
+        "data-preview-save",
+        "data-preview-editor",
+        "api.containers.saveFile(",
+        "Ctrl+S",
         "pre.textContent = data.content",
         "copyWithToast",
         "confirmDialog",
@@ -1889,6 +2072,8 @@ def test_frontend_entry_points_buttons_and_api_helpers():
     assert "/files/download${qs({ path })}" in api
     assert "/files/archive" in api
     assert "/files/upload${qs({ path, filename, overwrite })}" in api
+    assert "/files/content" in api
+    assert "saveFile:" in api
     assert "Content-Disposition" in api
     assert "dispositionFilename" in api
     assert "URL.createObjectURL" in api
@@ -1910,6 +2095,9 @@ def test_frontend_entry_points_buttons_and_api_helpers():
         ".files-actions",
         ".files-row-status",
         ".files-preview-pre",
+        ".files-editor",
+        ".files-edit-area",
+        ".files-edit-foot",
         "@media (max-width: 640px)",
         ":focus-visible",
     ):

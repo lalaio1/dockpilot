@@ -129,19 +129,63 @@ def test_requirements_are_exact_and_hash_locked():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="run.sh/bash são do Linux/POSIX")
-def test_run_sh_installs_with_hashes_and_without_upgrading_pip():
+def test_launchers_install_with_hashes_and_run_sh_delegates_to_run_py():
+    run_py = (PROJECT_ROOT / "run.py").read_text(encoding="utf-8")
+    assert "--require-hashes" in run_py
+    assert '"pip"' in run_py and '"install"' in run_py
+    assert "--upgrade pip" not in run_py
+    assert "pip install --upgrade" not in run_py
+    assert "--trusted-host" not in run_py
+    assert "--index-url" not in run_py
+    assert "requirements.txt" in run_py
+
     text = RUN_SH.read_text(encoding="utf-8")
-    assert "--require-hashes" in text
-    assert "pip install" in text
-    assert "--upgrade pip" not in text
-    assert "pip install --upgrade" not in text
-    assert "--trusted-host" not in text
-    assert "--index-url" not in text
-    assert "requirements.txt" in text
     assert os.access(RUN_SH, os.X_OK), "run.sh deve ser executável"
     assert "\r\n" not in text
+    assert "run.py" in text
+    assert "exec " in text
+    assert "pip install" not in text
+    assert "requirements.txt" not in text
+    assert "--require-hashes" not in text
 
     check = subprocess.run(
         ["bash", "-n", str(RUN_SH)], capture_output=True, text=True, timeout=20
     )
     assert check.returncode == 0, check.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="run.sh/POSIX")
+def test_run_sh_delegates_to_run_py_and_rejects_old_python(tmp_path):
+    log = tmp_path / "fake-py.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "python3"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then exit 0; fi\n'
+        'printf "%s\\n" "$@" > "$FAKE_PY_LOG"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    env = os.environ.copy()
+    env.pop("PYTHON", None)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["FAKE_PY_LOG"] = str(log)
+    result = subprocess.run(
+        [str(RUN_SH), "--help"], cwd=PROJECT_ROOT, env=env, capture_output=True, text=True, timeout=20
+    )
+    assert result.returncode == 0, result.stderr
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert lines == [str(PROJECT_ROOT / "run.py"), "--help"]
+
+    old = bin_dir / "python3"
+    old.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    old.chmod(0o755)
+    old_fallback = bin_dir / "python"
+    old_fallback.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    old_fallback.chmod(0o755)
+    rejected = subprocess.run(
+        [str(RUN_SH), "--help"], cwd=PROJECT_ROOT, env=env, capture_output=True, text=True, timeout=20
+    )
+    assert rejected.returncode == 1
+    assert "Python 3.11 ou superior" in rejected.stderr

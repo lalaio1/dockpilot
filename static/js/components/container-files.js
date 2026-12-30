@@ -16,9 +16,10 @@ import {
 } from "../ui.js";
 import { formatBytes, formatDate, pluralize } from "../utils.js";
 
-const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
-const MAX_SELECTION = 50;
-const MAX_LIST_ENTRIES = 2000;
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_SELECTION = 100;
+const MAX_LIST_ENTRIES = 5000;
+const MAX_EDIT_BYTES = 2 * 1024 * 1024;
 const VALID_TYPES = new Set(["dir", "file", "symlink", "other"]);
 
 function parentPath(path) {
@@ -181,7 +182,7 @@ export function openContainerFilesModal(container) {
       </div>
     `,
     footer: `
-      <span class="foot-left">Somente leitura no host · links simbólicos não são seguidos · pastas em .tar.gz · upload até 8 MiB por arquivo</span>
+      <span class="foot-left">Operações feitas dentro do container · links simbólicos não são seguidos · pastas em .tar.gz · upload até 64 MiB por arquivo · edição de texto até 2 MiB</span>
       <button type="button" class="btn btn-ghost" data-modal-close>Fechar</button>
     `,
     onClose: () => {
@@ -717,6 +718,10 @@ export function openContainerFilesModal(container) {
 
   function openPreview(node) {
     let preview = null;
+    let editing = false;
+    let saving = false;
+    let draft = "";
+    let editDirty = false;
     const previewModal = openModal({
       title: node.name || "Pré-visualização",
       subtitle: `${containerName} · ${node.path}`,
@@ -728,6 +733,7 @@ export function openContainerFilesModal(container) {
             <span class="tag-chip mono">${escapeHtml(node.path)}</span>
             <span class="tag-chip">${escapeHtml(formatBytes(node.size))}</span>
           </div>
+          <div class="js-preview-alert"></div>
           <div data-preview-body>
             <div class="loading-block"><span class="spinner"></span> Carregando pré-visualização…</div>
           </div>
@@ -736,15 +742,44 @@ export function openContainerFilesModal(container) {
       footer: `
         <button type="button" class="btn btn-ghost" data-modal-close>Fechar</button>
         <button type="button" class="btn btn-secondary" data-preview-copy disabled>${icon("copy", 14)} Copiar conteúdo</button>
+        <button type="button" class="btn btn-secondary" data-preview-edit disabled>${icon("pencil", 14)} Editar</button>
+        <button type="button" class="btn btn-secondary hidden" data-preview-cancel-edit>Cancelar edição</button>
+        <button type="button" class="btn btn-primary hidden" data-preview-save disabled>${icon("save", 14)} Salvar</button>
         <button type="button" class="btn btn-primary" data-preview-download>${icon("download", 14)} Baixar arquivo</button>
       `,
     });
     const previewBody = previewModal.body.querySelector("[data-preview-body]");
     const previewMeta = previewModal.body.querySelector("[data-preview-meta]");
+    const previewAlert = previewModal.body.querySelector(".js-preview-alert");
     const copyBtn = previewModal.foot.querySelector("[data-preview-copy]");
+    const editBtn = previewModal.foot.querySelector("[data-preview-edit]");
+    const cancelEditBtn = previewModal.foot.querySelector("[data-preview-cancel-edit]");
+    const saveBtn = previewModal.foot.querySelector("[data-preview-save]");
     const downloadBtn = previewModal.foot.querySelector("[data-preview-download]");
 
-    function renderPreviewMeta(data) {
+    function editableReason(data) {
+      if (data?.binary) return "Arquivos binários não podem ser editados.";
+      if (data?.truncated) return `Arquivo maior que o limite de edição (${formatBytes(MAX_EDIT_BYTES)}).`;
+      if (!data?.editable) return "Este arquivo não pode ser editado como texto UTF-8.";
+      if (Number(data?.size) > MAX_EDIT_BYTES) return `Arquivo maior que o limite de edição (${formatBytes(MAX_EDIT_BYTES)}).`;
+      return "";
+    }
+
+    function syncPreviewButtons() {
+      editBtn.classList.toggle("hidden", editing);
+      copyBtn.classList.toggle("hidden", editing);
+      downloadBtn.classList.toggle("hidden", editing);
+      cancelEditBtn.classList.toggle("hidden", !editing);
+      saveBtn.classList.toggle("hidden", !editing);
+      editBtn.disabled = saving || !preview || !preview.editable || Number(preview.size) > MAX_EDIT_BYTES;
+      editBtn.title = editBtn.disabled && preview ? editableReason(preview) : "Editar arquivo";
+      copyBtn.disabled = saving || editing || !preview || preview.binary;
+      downloadBtn.disabled = saving;
+      cancelEditBtn.disabled = saving;
+      saveBtn.disabled = saving || !editDirty;
+    }
+
+    function renderPreviewMeta(data, { isEditing = false } = {}) {
       const chips = [
         `<span class="tag-chip mono">${escapeHtml(data.path || node.path)}</span>`,
         `<span class="tag-chip">${escapeHtml(formatBytes(data.size))}</span>`,
@@ -752,53 +787,212 @@ export function openContainerFilesModal(container) {
       ];
       if (data.binary) chips.push(`<span class="badge badge-amber">binário</span>`);
       if (data.truncated) chips.push(`<span class="badge badge-blue">prévia limitada</span>`);
+      if (isEditing) chips.push(`<span class="badge badge-amber">editando</span>`);
       previewMeta.innerHTML = chips.join("");
+    }
+
+    function renderTextView(data) {
+      const wrap = document.createElement("div");
+      wrap.className = "files-preview-content";
+      if (data.message) {
+        const alertEl = document.createElement("div");
+        alertEl.className = "alert alert-info";
+        alertEl.innerHTML = `${icon("info", 17)}<div class="alert-body"><div></div></div>`;
+        const textEl = alertEl.querySelector(".alert-body > div");
+        if (textEl) textEl.textContent = data.message;
+        wrap.appendChild(alertEl);
+      }
+      const pre = document.createElement("pre");
+      pre.className = "files-preview-pre";
+      pre.tabIndex = 0;
+      pre.setAttribute("aria-label", `Conteúdo de ${node.name}`);
+      if (data.content) {
+        pre.textContent = data.content;
+      } else {
+        pre.textContent = "(arquivo vazio)";
+        pre.classList.add("files-preview-empty");
+      }
+      wrap.appendChild(pre);
+      previewBody.replaceChildren(wrap);
+    }
+
+    function renderPreviewView(data) {
+      preview = data;
+      previewAlert.replaceChildren();
+      renderPreviewMeta(data);
+      if (data.binary) {
+        previewBody.innerHTML = `
+          <div class="alert alert-warning">
+            ${icon("alert-triangle", 17)}
+            <div class="alert-body">
+              <strong>Arquivo binário</strong>
+              <div>${escapeHtml(data.message || "O arquivo parece ser binário e não pode ser exibido como texto.")}</div>
+              <div class="hint mt-8">Use o botão "Baixar arquivo" para obter o conteúdo completo.</div>
+            </div>
+          </div>
+        `;
+      } else {
+        renderTextView(data);
+      }
+      syncPreviewButtons();
+    }
+
+    function renderEditor() {
+      previewAlert.replaceChildren();
+      renderPreviewMeta(preview || { path: node.path, size: node.size, mtime: node.mtime }, { isEditing: true });
+      const wrap = document.createElement("div");
+      wrap.className = "files-editor";
+      const infoAlert = document.createElement("div");
+      infoAlert.className = "alert alert-info";
+      infoAlert.innerHTML = `${icon("info", 17)}<div class="alert-body"><div></div></div>`;
+      const infoText = infoAlert.querySelector(".alert-body > div");
+      if (infoText) {
+        infoText.textContent = `As alterações são gravadas diretamente no container (limite de ${formatBytes(MAX_EDIT_BYTES)}). Use Ctrl+S para salvar.`;
+      }
+      const textarea = document.createElement("textarea");
+      textarea.className = "textarea mono files-edit-area";
+      textarea.setAttribute("data-preview-editor", "");
+      textarea.setAttribute("aria-label", `Editar conteúdo de ${node.name || node.path}`);
+      textarea.spellcheck = false;
+      textarea.value = draft;
+      const foot = document.createElement("div");
+      foot.className = "files-edit-foot";
+      const info = document.createElement("span");
+      info.className = "hint";
+      const updateInfo = () => {
+        const bytes = new TextEncoder().encode(draft).length;
+        info.textContent = `${pluralize(draft.split("\n").length, "linha", "linhas")} · ${formatBytes(bytes)} de ${formatBytes(MAX_EDIT_BYTES)}`;
+        if (bytes > MAX_EDIT_BYTES) info.textContent += " · limite excedido";
+      };
+      updateInfo();
+      textarea.addEventListener("input", () => {
+        draft = textarea.value;
+        editDirty = draft !== (preview?.content || "");
+        updateInfo();
+        syncPreviewButtons();
+      });
+      textarea.addEventListener("keydown", (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          if (!saving && editDirty) saveFile();
+        }
+      });
+      foot.appendChild(info);
+      wrap.append(infoAlert, textarea, foot);
+      previewBody.replaceChildren(wrap);
+      syncPreviewButtons();
+      setTimeout(() => {
+        if (!previewModal.closed) textarea.focus();
+      }, 0);
+    }
+
+    function startEditing() {
+      if (saving || !preview?.editable || Number(preview.size) > MAX_EDIT_BYTES) return;
+      editing = true;
+      draft = preview.content || "";
+      editDirty = false;
+      renderEditor();
+    }
+
+    function stopEditing() {
+      editing = false;
+      editDirty = false;
+      draft = "";
+      if (preview) renderPreviewView(preview);
+    }
+
+    async function cancelEditing() {
+      if (saving) return;
+      if (editDirty) {
+        const discard = await confirmDialog({
+          title: "Descartar alterações?",
+          subtitle: node.path,
+          messageHtml: "As alterações não salvas serão perdidas.",
+          confirmText: "Descartar",
+          tone: "danger",
+          iconName: "alert-triangle",
+        });
+        if (!discard || previewModal.closed) return;
+      }
+      stopEditing();
+    }
+
+    async function saveFile() {
+      if (saving || !editing || !preview) return;
+      const bytes = new TextEncoder().encode(draft).length;
+      if (draft.includes("\u0000")) {
+        showInlineAlert(previewAlert, "O conteúdo contém caractere nulo e não pode ser salvo.", "error");
+        return;
+      }
+      if (bytes > MAX_EDIT_BYTES) {
+        showInlineAlert(
+          previewAlert,
+          `Arquivo grande demais para salvar (limite de ${formatBytes(MAX_EDIT_BYTES)}).`,
+          "error",
+          "Reduza o conteúdo ou use o terminal do container."
+        );
+        return;
+      }
+      saving = true;
+      showInlineAlert(previewAlert, "");
+      setButtonLoading(saveBtn, true, "Salvando…");
+      const textarea = previewBody.querySelector("[data-preview-editor]");
+      if (textarea) textarea.disabled = true;
+      syncPreviewButtons();
+      try {
+        const result = await api.containers.saveFile(containerName, node.path, draft);
+        if (previewModal.closed) return;
+        const savedSize = Number(result?.size ?? bytes);
+        const savedMtime = Number(result?.mtime ?? preview.mtime ?? 0);
+        preview = {
+          ...preview,
+          content: draft,
+          size: savedSize,
+          mtime: savedMtime,
+          truncated: false,
+          binary: false,
+          editable: savedSize <= MAX_EDIT_BYTES,
+          message: "",
+        };
+        node.size = savedSize;
+        node.mtime = savedMtime;
+        editing = false;
+        editDirty = false;
+        draft = "";
+        renderPreviewView(preview);
+        if (!closed) render();
+        toast(result?.message || `Arquivo "${node.name}" salvo.`, "success");
+      } catch (error) {
+        if (previewModal.closed) return;
+        showInlineAlert(
+          previewAlert,
+          error?.message || "Não foi possível salvar o arquivo.",
+          "error",
+          error?.hint || ""
+        );
+        toastApiError(error);
+        const freshTextarea = previewBody.querySelector("[data-preview-editor]");
+        if (freshTextarea) freshTextarea.disabled = false;
+      } finally {
+        saving = false;
+        if (!previewModal.closed) {
+          setButtonLoading(saveBtn, false);
+          syncPreviewButtons();
+        }
+      }
     }
 
     async function loadPreview() {
       previewBody.innerHTML = `<div class="loading-block"><span class="spinner"></span> Carregando pré-visualização…</div>`;
+      previewAlert.replaceChildren();
+      preview = null;
+      editBtn.disabled = true;
       copyBtn.disabled = true;
+      syncPreviewButtons();
       try {
         const data = await api.containers.previewFile(containerName, node.path);
         if (previewModal.closed) return;
-        preview = data;
-        renderPreviewMeta(data);
-        if (data.binary) {
-          previewBody.innerHTML = `
-            <div class="alert alert-warning">
-              ${icon("alert-triangle", 17)}
-              <div class="alert-body">
-                <strong>Arquivo binário</strong>
-                <div>${escapeHtml(data.message || "O arquivo parece ser binário e não pode ser exibido como texto.")}</div>
-                <div class="hint mt-8">Use o botão "Baixar arquivo" para obter o conteúdo completo.</div>
-              </div>
-            </div>
-          `;
-          return;
-        }
-        const wrap = document.createElement("div");
-        wrap.className = "files-preview-content";
-        if (data.message) {
-          const alertEl = document.createElement("div");
-          alertEl.className = "alert alert-info";
-          alertEl.innerHTML = `${icon("info", 17)}<div class="alert-body"><div></div></div>`;
-          const textEl = alertEl.querySelector(".alert-body > div");
-          if (textEl) textEl.textContent = data.message;
-          wrap.appendChild(alertEl);
-        }
-        const pre = document.createElement("pre");
-        pre.className = "files-preview-pre";
-        pre.tabIndex = 0;
-        pre.setAttribute("aria-label", `Conteúdo de ${node.name}`);
-        if (data.content) {
-          pre.textContent = data.content;
-        } else {
-          pre.textContent = "(arquivo vazio)";
-          pre.classList.add("files-preview-empty");
-        }
-        wrap.appendChild(pre);
-        previewBody.replaceChildren(wrap);
-        copyBtn.disabled = false;
+        renderPreviewView(data);
       } catch (error) {
         if (previewModal.closed) return;
         renderPreviewMeta({
@@ -808,6 +1002,8 @@ export function openContainerFilesModal(container) {
           binary: false,
           truncated: false,
         });
+        copyBtn.disabled = true;
+        editBtn.disabled = true;
         previewBody.innerHTML = `
           <div class="alert alert-error">
             ${icon("x-circle", 17)}
@@ -824,6 +1020,9 @@ export function openContainerFilesModal(container) {
     copyBtn.addEventListener("click", () => {
       if (preview && !preview.binary) copyWithToast(preview.content || "", "Conteúdo copiado.");
     });
+    editBtn.addEventListener("click", () => startEditing());
+    cancelEditBtn.addEventListener("click", () => { cancelEditing(); });
+    saveBtn.addEventListener("click", () => { saveFile(); });
     downloadBtn.addEventListener("click", async () => {
       setButtonLoading(downloadBtn, true, "Baixando…");
       try {

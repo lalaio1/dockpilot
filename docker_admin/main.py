@@ -12,7 +12,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from . import config
-from .api import containers, files, images, profiles, resources, system, terminal_ws
+from .api import containers, files, images, profiles, resources, streams, system, terminal_ws
+from .audit import MUTATING_METHODS, record_request
 from .auth import (
     COOKIE_NAME,
     AuthMiddleware,
@@ -30,6 +31,7 @@ logger = logging.getLogger("dockpilot")
 
 MAX_LOGIN_BODY = 8192
 MAX_REQUEST_BODY = 1024 * 1024
+MAX_FILE_CONTENT_BODY = 16 * 1024 * 1024
 
 DESCRIPTION = """
 Interface web local para administrar o Docker: containers, imagens, volumes, redes,
@@ -72,11 +74,15 @@ class BodyLimitMiddleware:
         max_bytes: int = MAX_REQUEST_BODY,
         skip_paths=("/api/auth/login",),
         skip_suffixes=(),
+        route_limits=None,
     ):
         self.app = app
         self.max_bytes = max_bytes
         self.skip_paths = frozenset(skip_paths)
         self.skip_suffixes = tuple(skip_suffixes)
+        self.route_limits = {
+            str(suffix): int(limit) for suffix, limit in (route_limits or {}).items()
+        }
 
     async def _too_large(self, scope, receive, send) -> None:
         response = JSONResponse(
@@ -96,6 +102,11 @@ class BodyLimitMiddleware:
         if method in ("GET", "HEAD", "OPTIONS"):
             await self.app(scope, receive, send)
             return
+        limit = self.max_bytes
+        for suffix, route_limit in self.route_limits.items():
+            if path.endswith(suffix):
+                limit = route_limit
+                break
         headers = {
             key.decode("latin-1").lower(): value.decode("latin-1")
             for key, value in scope.get("headers", [])
@@ -106,7 +117,7 @@ class BodyLimitMiddleware:
                 declared = int(content_length.strip())
             except ValueError:
                 declared = None
-            if declared is not None and declared > self.max_bytes:
+            if declared is not None and declared > limit:
                 await self._too_large(scope, receive, send)
                 return
 
@@ -120,7 +131,7 @@ class BodyLimitMiddleware:
                 continue
             body = message.get("body", b"") or b""
             total += len(body)
-            if total > self.max_bytes:
+            if total > limit:
                 await self._too_large(scope, receive, send)
                 return
             chunks.append(body)
@@ -199,7 +210,10 @@ def create_app() -> FastAPI:
     app.state.login_limiter = LoginRateLimiter()
 
     app.add_middleware(
-        BodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY, skip_suffixes=("/files/upload",)
+        BodyLimitMiddleware,
+        max_bytes=MAX_REQUEST_BODY,
+        skip_suffixes=("/files/upload",),
+        route_limits={"/files/content": MAX_FILE_CONTENT_BODY},
     )
     if auth is not None:
         app.add_middleware(AuthMiddleware, auth=auth)
@@ -207,10 +221,52 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def _headers(request: Request, call_next):
         response: Response | None = None
-        csp_nonce = secrets.token_urlsafe(24) if request.url.path == "/" else ""
+        method = request.method.upper()
+        path = request.url.path
+        audit_enabled = True
+        audit_max_entries = 1000
+        if method in MUTATING_METHODS and path.startswith("/api/"):
+            try:
+                audit_settings = system.settings_store.load()
+            except Exception as exc:
+                logger.warning(
+                    "Não foi possível carregar configurações de auditoria (%s); usando padrões.",
+                    type(exc).__name__,
+                )
+            else:
+                audit_enabled = bool(audit_settings.audit_enabled)
+                audit_max_entries = int(audit_settings.audit_max_entries)
+
+        def _write_audit(status_code: int) -> None:
+            try:
+                current_auth = app.state.auth
+                if current_auth is None:
+                    actor = "local"
+                elif getattr(request.state, "auth_sid", None):
+                    actor = current_auth.user
+                else:
+                    actor = ""
+                remote = request.client.host if request.client else ""
+                record_request(
+                    request,
+                    status=status_code,
+                    actor=actor,
+                    remote=remote,
+                    enabled=audit_enabled,
+                    max_entries=audit_max_entries,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Falha ao registrar auditoria de %s %s (%s).",
+                    method,
+                    path,
+                    type(exc).__name__,
+                )
+
+        csp_nonce = secrets.token_urlsafe(24) if path == "/" else ""
         if csp_nonce:
             request.state.csp_nonce = csp_nonce
-        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        if method in MUTATING_METHODS:
             if not request_origin_allowed(
                 request.headers.get("origin"),
                 request.headers.get("referer"),
@@ -220,7 +276,11 @@ def create_app() -> FastAPI:
                     {"detail": "Origem da requisição não permitida."}, status_code=403
                 )
         if response is None:
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception:
+                _write_audit(500)
+                raise
         path = request.url.path
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault(
@@ -245,6 +305,7 @@ def create_app() -> FastAPI:
                 "Content-Security-Policy",
                 APP_CSP.format(extra_ws=ws_extra, nonce=nonce_part),
             )
+        _write_audit(response.status_code)
         return response
 
     @app.exception_handler(DockerError)
@@ -297,6 +358,7 @@ def create_app() -> FastAPI:
     app.include_router(files.router)
     app.include_router(profiles.router)
     app.include_router(terminal_ws.router)
+    app.include_router(streams.router)
     app.include_router(images.router)
     app.include_router(resources.router)
 

@@ -184,3 +184,41 @@ def test_resolved_terminal_invalid_settings_uses_safe_fallback(tmp_path, caplog)
     assert terminal.shell == ""
     assert terminal.init_commands == []
     assert terminal.run_init is True
+
+
+def test_corrupt_state_is_logged_on_load_and_preserved_on_save(tmp_path, caplog):
+    settings_path = tmp_path / "settings.json"
+    settings = SettingsStore(settings_path)
+    caplog.set_level(logging.WARNING, logger="dockpilot.store")
+
+    settings_path.write_text("{corrompido", encoding="utf-8")
+    assert settings.load() == AppSettings()
+    assert "corrompido ou ilegível" in caplog.text
+    assert not (tmp_path / "settings.json.corrupt").exists()
+
+    settings.save(AppSettings(terminal_font_size=18))
+    backup = tmp_path / "settings.json.corrupt"
+    assert backup.read_text(encoding="utf-8") == "{corrompido"
+    assert settings.load().terminal_font_size == 18
+
+    settings_path.write_text('{"terminal_font_size": 999}', encoding="utf-8")
+    assert settings.load() == AppSettings()
+    settings.save(AppSettings(terminal_font_size=20))
+    assert backup.read_text(encoding="utf-8") == '{"terminal_font_size": 999}'
+
+    # Um estado válido não deve gerar backup novo.
+    backup.write_text("anterior", encoding="utf-8")
+    settings.save(AppSettings(terminal_font_size=22))
+    assert backup.read_text(encoding="utf-8") == "anterior"
+
+    profiles_path = tmp_path / "profiles.json"
+    profiles = ProfileStore(profiles_path)
+    profiles_path.write_text("{quebrado", encoding="utf-8")
+    caplog.clear()
+    assert profiles.all() == {}
+    assert "corrompido ou ilegível" in caplog.text
+    assert not (tmp_path / "profiles.json.corrupt").exists()
+
+    profiles._save({"app": {"name": "app"}})
+    assert (tmp_path / "profiles.json.corrupt").read_text(encoding="utf-8") == "{quebrado"
+    assert set(profiles.all()) == {"app"}

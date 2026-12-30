@@ -29,6 +29,8 @@ import {
   maskSecretsInText,
 } from "../utils.js";
 
+const MAX_LOG_CHARS = 500_000;
+
 function secretChipHtml(name, value) {
   return `<span class="env-chip" data-secret-chip><b>${escapeHtml(name)}</b><span class="env-secret-value" data-secret-value hidden>=${escapeHtml(value)}</span><span class="env-secret-mask" data-secret-mask>=${SECRET_MASK}</span><button type="button" class="btn-icon btn-icon-sm env-reveal" data-reveal-env title="Revelar valor" aria-label="Revelar valor de ${escapeHtml(name)}" aria-pressed="false">${icon("eye", 13)}</button></span>`;
 }
@@ -282,26 +284,111 @@ export function openContainerDrawer(initialContainer, options = {}) {
     query: "",
     follow: false,
     wrap: false,
-    timer: null,
+    streamAbort: null,
+    streamTimer: null,
     lastError: null,
   };
 
   function stopLogsFollow() {
-    if (logsState.timer) {
-      clearInterval(logsState.timer);
-      logsState.timer = null;
+    if (logsState.streamTimer) {
+      clearTimeout(logsState.streamTimer);
+      logsState.streamTimer = null;
+    }
+    if (logsState.streamAbort) {
+      try { logsState.streamAbort.abort(); } catch { /* ignore */ }
+      logsState.streamAbort = null;
     }
   }
 
-  function scheduleLogsFollow() {
+  function scheduleLogsReconnect() {
+    if (logsState.streamTimer || closed || !logsState.follow || activeTab !== "logs") return;
+    logsState.streamTimer = setTimeout(() => {
+      logsState.streamTimer = null;
+      if (closed || !logsState.follow || activeTab !== "logs") return;
+      if (document.hidden) return;
+      startLogsFollow({ reset: true });
+    }, 2000);
+  }
+
+  function appendLogsChunk(chunk) {
+    if (typeof chunk !== "string" || !chunk) return;
+    let text = `${logsState.text || ""}${chunk}`;
+    if (text.length > MAX_LOG_CHARS) text = text.slice(text.length - MAX_LOG_CHARS);
+    logsState.text = text;
+    logsState.loaded = true;
+    logsState.lastError = null;
+    updateLogsOutput({ scroll: true });
+  }
+
+  async function startLogsFollow({ reset = false } = {}) {
     stopLogsFollow();
     if (closed || !logsState.follow || activeTab !== "logs") return;
-    logsState.timer = setInterval(() => {
-      if (closed || !logsState.follow || activeTab !== "logs" || loadingLogs) return;
-      if (document.hidden) return;
-      if (document.querySelector(".modal-overlay, .terminal-overlay")) return;
-      fetchLogs({ silent: true });
-    }, 2000);
+    const controller = new AbortController();
+    logsState.streamAbort = controller;
+    if (reset) {
+      logsState.text = "";
+      logsState.loaded = false;
+      logsState.lastError = null;
+      const out = bodyEl.querySelector("#logs-output");
+      if (out) {
+        out.textContent = "Carregando logs…";
+        out.dataset.placeholder = "Carregando logs…";
+      }
+      const countEl = bodyEl.querySelector("#logs-filter-count");
+      if (countEl) countEl.textContent = "";
+    }
+    const url = api.containers.logsStreamUrl(name, {
+      tail: logsState.tail,
+      timestamps: logsState.timestamps,
+    });
+    try {
+      await api.streamSse(url, {
+        signal: controller.signal,
+        onEvent: ({ event, data }) => {
+          if (closed || controller.signal.aborted) return;
+          if (event === "log") {
+            appendLogsChunk(data?.text || "");
+          } else if (event === "error") {
+            logsState.lastError = `Erro no acompanhamento: ${data?.message || "falha desconhecida"}${data?.hint ? `\n${data.hint}` : ""}`;
+            updateLogsOutput();
+          } else if (event === "end") {
+            if (data?.reason === "auth") {
+              logsState.follow = false;
+              logsState.lastError = "Sessão expirada. Faça login novamente.";
+              stopLogsFollow();
+              updateLogsOutput();
+              return;
+            }
+            if (data?.reason === "exit" && data?.code && data?.message) {
+              logsState.lastError = `Erro ao acompanhar logs: ${data.message}`;
+              updateLogsOutput();
+            }
+            scheduleLogsReconnect();
+          }
+        },
+      });
+      if (closed || controller.signal.aborted) return;
+      if (!logsState.loaded) {
+        logsState.loaded = true;
+        updateLogsOutput({ scroll: true });
+      }
+      scheduleLogsReconnect();
+    } catch (error) {
+      if (error?.name === "AbortError" || closed || controller.signal.aborted) return;
+      logsState.lastError = `Erro ao acompanhar logs: ${error?.message || "falha desconhecida"}${error?.hint ? `\n${error.hint}` : ""}`;
+      if (logsState.loaded) {
+        updateLogsOutput();
+      } else {
+        const out = bodyEl.querySelector("#logs-output");
+        if (out) out.textContent = logsState.lastError;
+        const countEl = bodyEl.querySelector("#logs-filter-count");
+        if (countEl) countEl.textContent = "Falha ao atualizar";
+      }
+      if (error?.status === 401 || error?.status === 403 || error?.status === 404) return;
+      scheduleLogsReconnect();
+    } finally {
+      if (logsState.streamAbort === controller) logsState.streamAbort = null;
+    }
   }
 
   function close() {
@@ -587,7 +674,7 @@ export function openContainerDrawer(initialContainer, options = {}) {
           </select>
           <label class="check-inline" title="Incluir data e hora em cada linha"><input type="checkbox" id="logs-ts" ${logsState.timestamps ? "checked" : ""}> Timestamps</label>
           <label class="check-inline" title="Quebrar linhas longas para caber na largura"><input type="checkbox" id="logs-wrap" ${logsState.wrap ? "checked" : ""}> Quebrar linhas</label>
-          <label class="check-inline" title="Atualizar os logs automaticamente a cada 2 segundos"><input type="checkbox" id="logs-follow" ${logsState.follow ? "checked" : ""}> Acompanhar</label>
+          <label class="check-inline" title="Acompanhar novos logs em tempo real"><input type="checkbox" id="logs-follow" ${logsState.follow ? "checked" : ""}> Acompanhar</label>
           <span class="toolbar-spacer"></span>
           <button type="button" class="btn btn-secondary btn-sm${hasSecrets ? "" : " hidden"}" id="logs-reveal" aria-pressed="${logsState.reveal}">${icon(logsState.reveal ? "eye-off" : "eye", 14)} ${logsState.reveal ? "Ocultar valores" : "Revelar valores"}</button>
           <button type="button" class="btn btn-secondary btn-sm" id="logs-refresh" title="Recarregar logs">${icon("refresh-cw", 14)} Atualizar</button>
@@ -617,12 +704,14 @@ export function openContainerDrawer(initialContainer, options = {}) {
     bodyEl.querySelector("#logs-tail").addEventListener("change", (event) => {
       logsState.tail = Number(event.target.value) || 200;
       updateLogsHead();
-      fetchLogs();
+      if (logsState.follow) startLogsFollow({ reset: true });
+      else fetchLogs();
     });
     bodyEl.querySelector("#logs-ts").addEventListener("change", (event) => {
       logsState.timestamps = event.target.checked;
       updateLogsHead();
-      fetchLogs();
+      if (logsState.follow) startLogsFollow({ reset: true });
+      else fetchLogs();
     });
     bodyEl.querySelector("#logs-wrap").addEventListener("change", (event) => {
       logsState.wrap = event.target.checked;
@@ -631,12 +720,11 @@ export function openContainerDrawer(initialContainer, options = {}) {
     bodyEl.querySelector("#logs-follow").addEventListener("change", (event) => {
       logsState.follow = event.target.checked;
       if (logsState.follow) {
-        fetchLogs({ silent: logsState.loaded });
-        scheduleLogsFollow();
-        toast("Acompanhamento automático ativado (a cada 2s).", "info", { duration: 2000 });
+        startLogsFollow({ reset: true });
+        toast("Acompanhamento em tempo real ativado.", "info", { duration: 2000 });
       } else {
         stopLogsFollow();
-        toast("Acompanhamento automático desativado.", "info", { duration: 1800 });
+        toast("Acompanhamento em tempo real desativado.", "info", { duration: 1800 });
       }
       updateLogsHead();
     });
@@ -656,16 +744,19 @@ export function openContainerDrawer(initialContainer, options = {}) {
       logsState.reveal = !logsState.reveal;
       updateLogsOutput();
     });
-    bodyEl.querySelector("#logs-refresh").addEventListener("click", () => fetchLogs());
+    bodyEl.querySelector("#logs-refresh").addEventListener("click", () => {
+      if (logsState.follow) startLogsFollow({ reset: true });
+      else fetchLogs();
+    });
     bodyEl.querySelector("#logs-copy").addEventListener("click", () => {
       if (logsState.loaded) copyWithToast(logsState.text || "", "Logs copiados.");
     });
     bodyEl.querySelector("#logs-download").addEventListener("click", () => downloadLogs());
-    if (!logsState.loaded) fetchLogs();
+    if (logsState.follow) startLogsFollow({ reset: true });
+    else if (!logsState.loaded) fetchLogs();
     else {
       updateLogsOutput({ scroll: true });
     }
-    scheduleLogsFollow();
   }
 
   async function fetchLogs({ silent = false } = {}) {

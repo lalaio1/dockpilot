@@ -136,3 +136,20 @@ def test_recreate_rollback_refuses_to_rename_foreign_backup(monkeypatch):
 
     commands = [args for args, _ in calls]
     assert not any(cmd[0] == "rename" for cmd in commands)
+
+
+def test_docker_helpers_extracted_with_compat_reexports():
+    from docker_admin import docker_client, docker_helpers
+
+    assert docker_client.DockerError is docker_helpers.DockerError
+    assert docker_client.RunResult is docker_helpers.RunResult
+    assert docker_client._BoundedBuffer is docker_helpers._BoundedBuffer
+    assert docker_client._HeavyLimiter is docker_helpers._HeavyLimiter
+    assert docker_client._translate_error is docker_helpers._translate_error
+    assert docker_client._parse_size is docker_helpers._parse_size
+    assert docker_client._ensure_name is docker_helpers._ensure_name
+    # Helpers de processo continuam em docker_client para respeitar monkeypatches.
+    assert not hasattr(docker_helpers, "_kill_process_group")
+    assert not hasattr(docker_helpers, "_pump_windows_process")
+    assert callable(docker_client._kill_process_group)
+    assert callable(docker_client._pump_windows_process)

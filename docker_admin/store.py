@@ -39,14 +39,85 @@ def _atomic_write_json(path: Path, data: Any) -> None:
             pass
 
 
-def _read_json(path: Path) -> Any:
+def _read_json(path: Path, *, label: str = "estado") -> Any:
     try:
         with path.open("r", encoding="utf-8") as handle:
             return json.load(handle)
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Arquivo de %s corrompido ou ilegível em %s (%s); usando fallback seguro.",
+            label,
+            path,
+            type(exc).__name__,
+        )
         return None
+
+
+def _write_bytes_atomic(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _preserve_corrupt_state(path: Path, validator: Any) -> None:
+    try:
+        if not path.is_file():
+            return
+        payload = path.read_bytes()
+    except OSError:
+        return
+    try:
+        valid = bool(validator(payload))
+    except Exception:
+        valid = False
+    if valid:
+        return
+    backup_path = path.with_name(f"{path.name}.corrupt")
+    try:
+        _write_bytes_atomic(backup_path, payload)
+        logger.warning(
+            "Arquivo de estado inválido em %s preservado em %s antes de sobrescrever.",
+            path,
+            backup_path,
+        )
+    except OSError as exc:
+        logger.warning(
+            "Não foi possível preservar o backup do estado inválido %s (%s).",
+            path,
+            type(exc).__name__,
+        )
+
+
+def _valid_settings_payload(payload: bytes) -> bool:
+    try:
+        data = json.loads(payload.decode("utf-8"))
+        if not isinstance(data, dict):
+            return False
+        AppSettings.model_validate(data)
+        return True
+    except Exception:
+        return False
+
+
+def _valid_profiles_payload(payload: bytes) -> bool:
+    try:
+        data = json.loads(payload.decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(data, dict)
 
 
 class SettingsStore:
@@ -56,8 +127,14 @@ class SettingsStore:
 
     def load(self) -> AppSettings:
         with self._lock:
-            raw = _read_json(self.path)
+            raw = _read_json(self.path, label="configurações")
+            if raw is None:
+                return AppSettings()
             if not isinstance(raw, dict):
+                logger.warning(
+                    "Configurações inválidas em %s; usando padrões seguros (formato inesperado).",
+                    self.path,
+                )
                 return AppSettings()
             try:
                 return AppSettings.model_validate(raw)
@@ -71,6 +148,7 @@ class SettingsStore:
 
     def save(self, settings: AppSettings) -> AppSettings:
         with self._lock:
+            _preserve_corrupt_state(self.path, _valid_settings_payload)
             _atomic_write_json(self.path, settings.model_dump(mode="json"))
             return settings
 
@@ -82,16 +160,22 @@ class ProfileStore:
         self._lock = threading.RLock()
 
     def _load(self) -> dict[str, dict[str, Any]]:
-        raw = _read_json(self.path)
+        raw = _read_json(self.path, label="perfis")
         if isinstance(raw, dict) and isinstance(raw.get("profiles"), dict):
             profiles = raw["profiles"]
         elif isinstance(raw, dict):
             profiles = raw
         else:
+            if raw is not None:
+                logger.warning(
+                    "Perfis inválidos em %s; usando fallback seguro (formato inesperado).",
+                    self.path,
+                )
             profiles = {}
         return {str(k): v for k, v in profiles.items() if isinstance(v, dict)}
 
     def _save(self, profiles: dict[str, dict[str, Any]]) -> None:
+        _preserve_corrupt_state(self.path, _valid_profiles_payload)
         _atomic_write_json(self.path, {"version": 1, "profiles": profiles})
 
     def all(self) -> dict[str, dict[str, Any]]:

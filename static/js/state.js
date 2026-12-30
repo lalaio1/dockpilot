@@ -22,6 +22,8 @@ export const DEFAULT_SETTINGS = {
   terminal_scrollback: 5000,
   accent: "amber",
   monitor_interval: 5,
+  audit_enabled: true,
+  audit_max_entries: 1000,
 };
 
 export const appState = {

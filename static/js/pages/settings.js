@@ -16,6 +16,7 @@ import {
   copyWithToast,
   errorPanel,
   openModal,
+  confirmDialog,
   hasOpenOverlay,
 } from "../ui.js";
 import { parseCommandsInput, clone, formatBytes, safeInt, formatDate } from "../utils.js";
@@ -34,6 +35,7 @@ const NUMBER_FIELDS = {
   monitor_interval: { label: "Intervalo de monitoramento", min: 2, max: 30 },
   terminal_font_size: { label: "Tamanho da fonte do terminal", min: 10, max: 24 },
   terminal_scrollback: { label: "Linhas de histórico do terminal", min: 500, max: 100000 },
+  audit_max_entries: { label: "Máximo de entradas da auditoria", min: 1, max: 10000 },
 };
 
 const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
@@ -61,6 +63,8 @@ function normalizeSettings(data) {
     terminal_font_size: clampInt(merged.terminal_font_size, DEFAULT_SETTINGS.terminal_font_size, 10, 24),
     terminal_scrollback: clampInt(merged.terminal_scrollback, DEFAULT_SETTINGS.terminal_scrollback, 500, 100000),
     accent: ACCENT_IDS.includes(merged.accent) ? merged.accent : "amber",
+    audit_enabled: merged.audit_enabled !== false,
+    audit_max_entries: clampInt(merged.audit_max_entries, DEFAULT_SETTINGS.audit_max_entries, 1, 10000),
   };
 }
 
@@ -83,6 +87,8 @@ function settingsFromForm(form) {
     terminal_font_size: Number(form.terminal_font_size),
     terminal_scrollback: Number(form.terminal_scrollback),
     accent: ACCENT_IDS.includes(form.accent) ? form.accent : "amber",
+    audit_enabled: Boolean(form.audit_enabled),
+    audit_max_entries: Number(form.audit_max_entries),
   };
 }
 
@@ -103,6 +109,10 @@ export async function settingsPage(ctx) {
   let baseline = formSignature(formFromSettings(saved));
   let overview = appState.overview || null;
   let loadError = null;
+  let audit = { entries: [], total: 0, enabled: true, max_entries: 1000 };
+  let auditLoading = false;
+  let auditError = null;
+  let auditRequestSeq = 0;
 
   function securityNoteHtml() {
     if (appState.authEnabled) {
@@ -431,6 +441,24 @@ export async function settingsPage(ctx) {
               })}
             </div>
           </section>
+
+          <section class="form-section">
+            <div class="form-section-head">
+              <div class="form-section-title">${icon("history", 16)} Auditoria</div>
+              <div class="form-section-desc">Registre localmente as ações administrativas em <code>data/audit.jsonl</code>. Senhas, corpos de requisição e parâmetros de consulta não são gravados.</div>
+            </div>
+            <div class="form-grid">
+              ${fieldHtml({
+                id: "set-audit_max_entries",
+                label: "Retenção máxima",
+                hint: rawHtml("Entre <code>1</code> e <code>10000</code> entradas; as mais antigas são descartadas automaticamente."),
+                control: numberHtml("audit_max_entries", "entradas", "100"),
+              })}
+            </div>
+            <div class="settings-switches mt-12">
+              ${switchHtml("audit_enabled", "Ativar registro de auditoria", "Registra ações administrativas bem-sucedidas ou com erro, sem interromper a operação caso a gravação falhe.")}
+            </div>
+          </section>
         </div>
 
         <div class="settings-footer">
@@ -467,7 +495,111 @@ export async function settingsPage(ctx) {
             <div><strong>Sem segredos do Docker</strong><span>O arquivo não inclui containers, imagens nem credenciais do daemon.</span></div>
           </div>
         </div>
+      </section>
+      <section class="card card-pad audit-card" id="audit-card" aria-label="Registro de auditoria">
+        <div class="section-head section-head-flush">
+          <div>
+            <h2>${icon("history", 16)} Registro de auditoria</h2>
+            <p>Últimas ações administrativas registradas localmente. O histórico é limitado pela retenção configurada acima.</p>
+          </div>
+          <div class="backup-actions">
+            <button type="button" class="btn btn-secondary" data-action="audit-refresh">${icon("refresh-cw", 15)} Atualizar</button>
+            <button type="button" class="btn btn-danger" data-action="audit-clear">${icon("trash", 15)} Limpar registro</button>
+          </div>
+        </div>
+        <div class="js-audit-alert"></div>
+        <div id="audit-list"></div>
       </section>`;
+    renderAudit();
+  }
+
+  function formatAuditTime(value) {
+    if (!value) return "—";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    try {
+      return new Intl.DateTimeFormat("pt-BR", {
+        dateStyle: "short",
+        timeStyle: "medium",
+      }).format(date);
+    } catch {
+      return date.toLocaleString();
+    }
+  }
+
+  function renderAudit() {
+    const listEl = pageEl.querySelector("#audit-list");
+    if (!listEl) return;
+    const entries = Array.isArray(audit.entries) ? audit.entries : [];
+    const summary = `
+      <div class="audit-summary">
+        <span class="badge ${audit.enabled ? "badge-green" : "badge-neutral"}"><span class="dot"></span>${audit.enabled ? "ativa" : "desativada"}</span>
+        <span>${esc(entries.length)} de ${esc(safeInt(audit.total, entries.length))} entradas exibidas</span>
+        <span>· retenção de ${esc(safeInt(audit.max_entries, 1000))} entradas</span>
+      </div>`;
+
+    if (auditLoading && !entries.length) {
+      listEl.innerHTML = `${summary}<div class="audit-empty"><span class="spinner"></span> Carregando registro de auditoria…</div>`;
+      return;
+    }
+    if (auditError) {
+      listEl.innerHTML = `${summary}<div class="audit-empty">${esc(auditError?.message || "Não foi possível carregar o registro de auditoria.")}</div>`;
+      return;
+    }
+    if (!entries.length) {
+      listEl.innerHTML = `${summary}<div class="audit-empty">Nenhuma ação administrativa registrada ainda.</div>`;
+      return;
+    }
+    const rows = entries.map((entry) => {
+      const ok = entry?.outcome === "success";
+      const status = safeInt(entry?.status, 0);
+      const actor = entry?.actor ? esc(entry.actor) : "—";
+      const target = entry?.target ? esc(entry.target) : "—";
+      const action = esc(entry?.action || entry?.method || "—");
+      const when = esc(formatAuditTime(entry?.timestamp));
+      const title = [entry?.method, entry?.path, entry?.remote ? `de ${entry.remote}` : ""].filter(Boolean).join(" ");
+      return `<tr title="${esc(title)}">
+        <td class="audit-when">${when}</td>
+        <td class="audit-actor">${actor}</td>
+        <td class="audit-action">${action}</td>
+        <td class="audit-target">${target}</td>
+        <td><span class="badge ${ok ? "badge-green" : "badge-red"}">${esc(status || (ok ? "ok" : "erro"))}</span></td>
+      </tr>`;
+    }).join("");
+    listEl.innerHTML = `${summary}
+      <div class="audit-table-wrap">
+        <table class="audit-table">
+          <thead><tr><th>Quando</th><th>Ator</th><th>Ação</th><th>Alvo</th><th>Status</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+  }
+
+  async function loadAudit({ silent = false } = {}) {
+    if (auditLoading && silent) return false;
+    const seq = ++auditRequestSeq;
+    auditLoading = true;
+    auditError = null;
+    if (!silent) renderAudit();
+    try {
+      const response = await api.system.audit(200);
+      if (destroyed || seq !== auditRequestSeq || !ctx.isCurrent()) return false;
+      audit = {
+        entries: Array.isArray(response?.entries) ? response.entries : [],
+        total: safeInt(response?.total, 0),
+        enabled: response?.enabled !== false,
+        max_entries: safeInt(response?.max_entries, 1000),
+      };
+      auditLoading = false;
+      renderAudit();
+      return true;
+    } catch (error) {
+      if (destroyed || seq !== auditRequestSeq || !ctx.isCurrent()) return false;
+      auditLoading = false;
+      auditError = error;
+      renderAudit();
+      return false;
+    }
   }
 
   function syncAccentUi(accent) {
@@ -621,6 +753,7 @@ export async function settingsPage(ctx) {
         renderForm();
       }
       updateDirty();
+      void loadAudit({ silent });
       return true;
     } catch (error) {
       if (destroyed || seq !== requestSeq || !ctx.isCurrent()) return;
@@ -657,6 +790,7 @@ export async function settingsPage(ctx) {
       updateDirty();
       showInlineAlert(alertEl, "");
       toast("Configurações salvas com sucesso.", "success", { duration: 2600 });
+      await loadAudit({ silent: true });
     } catch (error) {
       if (destroyed) return;
       appState.settings = previous;
@@ -873,6 +1007,36 @@ export async function settingsPage(ctx) {
           fileInput.value = "";
           fileInput.click();
         }
+      } else if (actionEl.dataset.action === "audit-refresh") {
+        setButtonLoading(actionEl, true, "Atualizando…");
+        try {
+          await loadAudit();
+        } finally {
+          if (actionEl.isConnected) setButtonLoading(actionEl, false);
+        }
+      } else if (actionEl.dataset.action === "audit-clear") {
+        if (saved.confirm_destructive !== false) {
+          const confirmed = await confirmDialog({
+            title: "Limpar registro de auditoria",
+            message: "Todas as entradas do registro de auditoria local serão apagadas. Esta ação não pode ser desfeita.",
+            confirmText: "Limpar registro",
+            tone: "danger",
+            iconName: "trash",
+          });
+          if (!confirmed) return;
+        }
+        setButtonLoading(actionEl, true, "Limpando…");
+        try {
+          const res = await api.system.clearAudit();
+          toast(res?.message || "Registro de auditoria limpo.", "success");
+          showInlineAlert(alertEl, "");
+          await loadAudit();
+        } catch (error) {
+          toastApiError(error);
+          showInlineAlert(alertEl, error?.message || "Não foi possível limpar o registro de auditoria.", "error", error?.hint || "");
+        } finally {
+          if (actionEl.isConnected) setButtonLoading(actionEl, false);
+        }
       }
       return;
     }
@@ -920,6 +1084,7 @@ export async function settingsPage(ctx) {
     destroy: () => {
       destroyed = true;
       requestSeq += 1;
+      auditRequestSeq += 1;
     },
   };
 }

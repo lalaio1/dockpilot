@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white" alt="Docker">
-  <img src="https://img.shields.io/badge/testes-430%20passando-brightgreen" alt="430 testes passando">
+  <img src="https://img.shields.io/badge/testes-456%20passando-brightgreen" alt="456 testes passando">
   <img src="https://img.shields.io/badge/Linux%20%7C%20Windows-suportado-555" alt="Linux e Windows">
   <img src="https://img.shields.io/badge/licen%C3%A7a-MIT-blue" alt="Licença MIT">
 </p>
@@ -100,7 +100,7 @@ Todas as imagens abaixo são da interface real do DockPilot, com dados de exempl
     </td>
     <td>
       <img src="docs/screenshots/container-file-preview.png" alt="Pré-visualização de arquivo do container">
-      <br><strong>Pré-visualização de arquivo</strong> — veja arquivos de texto (até 256 KiB) com detecção de binários, copie o conteúdo ou baixe o arquivo.
+      <br><strong>Pré-visualização e edição de arquivo</strong> — veja arquivos de texto (até 2 MiB) com detecção de binários, edite e salve com <code>Ctrl+S</code>, copie o conteúdo ou baixe o arquivo.
     </td>
   </tr>
   <tr>
@@ -146,7 +146,7 @@ Todas as imagens abaixo são da interface real do DockPilot, com dados de exempl
   <tr>
     <td>
       <img src="docs/screenshots/settings.png" alt="Configurações do DockPilot">
-      <br><strong>Configurações</strong> — shell e comandos padrão, intervalo de atualização, confirmações, fonte e scrollback do terminal, cor de destaque, backup e dados do Docker Engine.
+      <br><strong>Configurações</strong> — shell e comandos padrão, intervalo de atualização, confirmações, fonte e scrollback do terminal, cor de destaque, backup, auditoria local e dados do Docker Engine.
     </td>
     <td>
       <img src="docs/screenshots/help.png" alt="Ajuda e guia rápido">
@@ -166,9 +166,9 @@ Todas as imagens abaixo são da interface real do DockPilot, com dados de exempl
 
 - **Visão geral:** status do Docker, contadores, uso de disco, resumo de recursos com gráficos compactos (CPU, memória, rede e processos), containers em destaque, uso de disco por tipo e atalhos para monitoramento, limpeza, backup e ajuda.
 - **Monitoramento:** página com CPU, memória, rede e disco em tempo real — medidores do host, gráficos de histórico, busca, ordenação, pausar/retomar e intervalo de coleta configurável (2–30 s).
-- **Containers:** iniciar, parar, reiniciar, pausar, remover, logs, inspeção, execução de comandos, terminal web (xterm.js), filtros por estado, busca, **ações em lote** (selecionar vários e iniciar/parar/reiniciar/pausar/retomar) e **duplicar container** como modelo no editor.
-- **Arquivos de containers em execução:** botão **Arquivos** na linha, no menu e nos detalhes do container (somente em execução). Navegue pela árvore de pastas com carga preguiçosa, filtre, copie caminhos, vá para a raiz ou para o `WorkingDir`, pré-visualize arquivos de texto (até 256 KiB, com detecção de binários e conteúdo renderizado como texto seguro), baixe um arquivo individual ou uma pasta/seleção múltipla em `.tar.gz` (até 50 itens, 500 arquivos, 1000 entradas e 64 MiB), e envie arquivos por upload sequencial de até 8 MiB cada, com confirmação antes de sobrescrever. A árvore indica links simbólicos e arquivos especiais sem segui-los. Usa scripts POSIX fixos via `docker exec` dentro do container; por isso requer um container Linux/POSIX com `/bin/sh` (funciona também em containers Linux no Docker Desktop do Windows) e mostra mensagem clara em containers Windows nativos sem shell POSIX.
-- **Logs:** filtro por texto, timestamps, quebra de linhas, acompanhamento automático, cópia e download, com segredos mascarados por padrão.
+- **Containers:** iniciar, parar, reiniciar, pausar, remover, logs, inspeção, execução de comandos, terminal web (xterm.js), filtros por estado, busca, **ações em lote** (selecionar vários e iniciar/parar/reiniciar/pausar/retomar) e **duplicar container** como modelo no editor. A lista é atualizada em tempo quase real pelos **eventos do Docker** (`GET /api/system/events/stream`), com debounce e fallback de atualização periódica.
+- **Arquivos de containers em execução:** botão **Arquivos** na linha, no menu e nos detalhes do container (somente em execução). Navegue pela árvore de pastas com carga preguiçosa, filtre, copie caminhos, vá para a raiz ou para o `WorkingDir`, pré-visualize arquivos de texto (até 2 MiB, com detecção de binários e conteúdo renderizado como texto seguro) e **edite/salve arquivos de texto** direto no modal de pré-visualização (até 2 MiB, com `Ctrl+S` e confirmação ao descartar alterações; a gravação é atômica no container e preserva permissões quando possível). Baixe um arquivo individual ou uma pasta/seleção múltipla em `.tar.gz` (até 100 itens, 2000 arquivos, 5000 entradas, 128 MiB por arquivo, 256 MiB no total e profundidade 64) e envie arquivos por upload sequencial de até 64 MiB cada, com confirmação antes de sobrescrever. A árvore indica links simbólicos e arquivos especiais sem segui-los. Usa scripts POSIX fixos via `docker exec` dentro do container; por isso requer um container Linux/POSIX com `/bin/sh` (funciona também em containers Linux no Docker Desktop do Windows) e mostra mensagem clara em containers Windows nativos sem shell POSIX.
+- **Logs:** filtro por texto, timestamps, quebra de linhas, acompanhamento automático **via streaming SSE** (`GET /api/containers/{name}/logs/stream`, sem polling), reconexão automática, cópia e download, com segredos mascarados por padrão.
 - **Abrir no terminal do PC:** gera o comando `docker exec -it` pronto para copiar e colar no terminal da máquina que executa o Docker (inclui shell, diretório de trabalho e variáveis do terminal; inicia ou retoma o container antes, se necessário). Quando o DockPilot roda na mesma máquina com ambiente gráfico e um emulador instalado (gnome-terminal, konsole, xterm etc.), tenta abrir direto; no Windows, abre uma janela do PowerShell com o comando codificado, quando `powershell.exe`/`pwsh` está disponível.
 - **Terminal com init commands:** cada container pode ter shell, variáveis e uma lista de comandos executados automaticamente ao abrir uma nova sessão de terminal — útil para containers efêmeros que perdem alterações ao serem reiniciados. No Windows, o terminal web usa ConPTY via `pywinpty`; no Linux/POSIX continua usando o PTY nativo.
 - **Editor completo de containers:** portas, volumes, ambiente, labels, redes, recursos, segurança, healthcheck, política de reinício, argumentos extras etc., com prévia do comando `docker create` e opção de começar a partir de um perfil salvo (modelo).
@@ -178,7 +178,7 @@ Todas as imagens abaixo são da interface real do DockPilot, com dados de exempl
 - **Limpeza segura (prune):** modal com pré-visualização do que será removido e do espaço potencialmente recuperável, escolhendo containers parados, imagens sem uso (inclusive com tag, opcional), volumes, redes e cache de build — nada é removido sem confirmação.
 - **Backup e restauração:** exportação/importação em JSON das preferências e dos perfis salvos, com revisão do conteúdo e modos **mesclar** ou **substituir tudo**.
 - **Busca rápida (Ctrl+K) e Ajuda:** paleta de comandos para navegar, limpar recursos, exportar backup e abrir containers; página de ajuda com primeiros passos, glossário, atalhos de teclado, boas práticas e perguntas frequentes.
-- **Configurações:** shell e comandos padrão, intervalo de atualização, confirmações de ações destrutivas, fonte e scrollback do terminal, intervalo de monitoramento, **cor de destaque** (caramelo, azul, esmeralda, violeta, rosa ou ciano) e backup/restauração.
+- **Configurações:** shell e comandos padrão, intervalo de atualização, confirmações de ações destrutivas, fonte e scrollback do terminal, intervalo de monitoramento, **cor de destaque** (caramelo, azul, esmeralda, violeta, rosa ou ciano), backup/restauração e **auditoria local** (ativável, com retenção configurável de 1 a 10.000 entradas, visualização e limpeza do registro). O histórico fica em `data/audit.jsonl` e registra ações administrativas sem gravar senhas, corpos ou parâmetros de consulta.
 - **Windows nativo:** inicializadores `run.ps1` (PowerShell) e `run.bat` (Prompt de Comando) que chamam `run.py`; Docker Desktop/CLI via PowerShell/CMD sem depender de Bash/WSL; PID e `--stop` com Win32 (`OpenProcess`/`WaitForSingleObject`, `taskkill /T` e `TerminateProcess`); encerramento por árvore de processos; `cloudflared.exe` oficial verificado; terminal web por ConPTY (`pywinpty`); e mesmo conjunto de recursos da versão Linux, com validação automatizada por mocks no Linux.
 - **Acessibilidade:** foco visível, armadilha de foco em modais, navegação por teclado na paleta e nos menus, botões com estado de carregamento e respeito a `prefers-reduced-motion`.
 - **Acesso protegido:** login por sessão stateful (cookie `HttpOnly`, `SameSite=Lax`, `Secure` atrás de HTTPS, validade de 12 horas), botão **Sair** na barra lateral, proteção de todas as rotas da API e do WebSocket do terminal, limite de tentativas de login e proteção CSRF por `Origin`/`Referer`. O logout revoga a sessão no servidor e encerra os terminais abertos com ela.
@@ -218,7 +218,7 @@ git pull
 
 - **Linux:** Docker Engine/CLI acessível ao usuário atual (ou grupo `docker`).
 - **Windows:** Windows 10/11 (ou Windows Server) com **Docker Desktop** (containers Linux ou Windows) ou Docker CLI/Engine acessível pelo PowerShell/CMD; PowerShell 5.1+ para `run.ps1` (ou use `run.bat` no Prompt de Comando). O Docker Desktop deve estar rodando e o usuário precisa ter acesso ao daemon.
-- Python **3.11+** (testado com 3.11 e 3.13). No Windows, instale pelo site oficial com **“Add python.exe to PATH”** marcado (ou use o launcher `py -3`).
+- Python **3.11+** (testado com 3.11 e 3.13). No Windows, instale pelo site oficial com **“Add python.exe to PATH”** marcado (ou use o launcher `py -3`). Os inicializadores `run.sh`, `run.ps1`, `run.bat` e `run.py` verificam a versão e mostram uma mensagem clara (em ASCII nos scripts) quando o Python está ausente ou é inferior a 3.11.
 - Acesso à internet na primeira execução (para baixar dependências Python e, no modo `--tunnel`, o `cloudflared`).
 - Opcional para desenvolvimento/testes: `pytest`, `httpx` e `playwright`.
 
@@ -241,8 +241,9 @@ chmod +x run.sh   # apenas se necessário
 ./run.sh
 ```
 
-Acesse [http://127.0.0.1:8765](http://127.0.0.1:8765). Na primeira execução, o `run.sh`
-cria uma `venv` em `.venv` e instala as dependências automaticamente.
+Acesse [http://127.0.0.1:8765](http://127.0.0.1:8765). O `run.sh` é um wrapper POSIX fino
+que delega ao `run.py` (o mesmo bootstrap cross-platform usado no Windows); na primeira
+execução, uma `venv` é criada em `.venv` e as dependências são instaladas automaticamente.
 
 Exemplos:
 
@@ -271,10 +272,10 @@ python3 -m venv .venv
 
 ### Instalação automática (o que o `run.sh` faz)
 
-- `run.sh` (Linux) e `run.ps1`/`run.bat` (Windows, que chamam o inicializador cross-platform `run.py`) verificam as dependências Python; se faltarem, criam uma `venv` em `.venv` (`.venv/bin/python` no POSIX, `.venv\Scripts\python.exe` no Windows) e instalam `requirements.txt` com `pip install --require-hashes -r requirements.txt`.
-- O arquivo fixa **22 pacotes** em versões exatas (`==`) com hashes SHA-256 de todos os artefatos publicados na PyPI (**622 hashes**), incluindo markers para `exceptiongroup` (apenas Python < 3.11), `uvloop` (fora de Windows/Cygwin/PyPy) e `pywinpty==3.1.2` (apenas `sys_platform == "win32"`, 17 hashes cobrindo wheels cp310–cp315 para `win_amd64`/`win_arm64` e sdist). Se a criação da `venv` não for possível, usa o Python do sistema quando ele já tiver as dependências.
+- O bootstrap é único: `run.sh` (wrapper POSIX) e `run.ps1`/`run.bat` (wrappers Windows) apenas localizam um Python 3.11+ e delegam para o `run.py`, que verifica as dependências, cria a `venv` em `.venv` (`.venv/bin/python` no POSIX, `.venv\Scripts\python.exe` no Windows) quando necessário e instala `requirements.txt` com `pip install --require-hashes -r requirements.txt`. Se a criação da `venv` não for possível, usa o Python do sistema quando ele já tiver as dependências.
+- O arquivo fixa **22 pacotes** em versões exatas (`==`) com hashes SHA-256 de todos os artefatos publicados na PyPI (**622 hashes**), incluindo markers para `exceptiongroup` (apenas Python < 3.11), `uvloop` (fora de Windows/Cygwin/PyPy) e `pywinpty==3.1.2` (apenas `sys_platform == "win32"`, 17 hashes cobrindo wheels cp310–cp315 para `win_amd64`/`win_arm64` e sdist).
 - `--tunnel` também baixa o `cloudflared` automaticamente para `.tools/cloudflared` (Linux) ou `.tools\cloudflared.exe` (Windows) quando necessário, com versão fixa **2026.12.2** e SHA-256 verificado. Plataformas Linux suportadas: amd64, arm64, arm, armhf e 386; Windows: amd64/ARM64 e 386. Em outras, use `DOCKPILOT_CLOUDFLARED_BIN`.
-- `--stop`, `-h` e `--help` não instalam nada (funcionam mesmo sem as dependências Python), tanto via `run.sh` quanto via `run.ps1`/`run.bat`/`run.py`.
+- `--stop`, `-h` e `--help` não instalam nada (funcionam sem as dependências Python, mas ainda exigem Python 3.11+), tanto via `run.sh` quanto via `run.ps1`/`run.bat`/`run.py`.
 - Nada é configurado para iniciar junto com o PC: não há autostart, systemd, `cron`, Agendador de Tarefas ou registro do Windows. O DockPilot só é executado quando você roda `run.sh`/`run.ps1`/`run.bat`.
 
 Para deixar tudo pré-instalado antes de compartilhar:
@@ -307,6 +308,8 @@ run.bat --stop
 ```
 
 Ou, de forma equivalente, `py -3 run.py` (ou `python run.py`) com as mesmas opções.
+Os launchers `run.ps1`/`run.bat` procuram primeiro o Python 3.11+ (`py -3`, depois
+`python`) e exibem uma mensagem clara em ASCII quando ele não existe ou é antigo demais.
 Acesse [http://127.0.0.1:8765](http://127.0.0.1:8765).
 
 > Se o PowerShell bloquear a execução de scripts por política (`ExecutionPolicy`), rode uma
@@ -371,7 +374,7 @@ processos do servidor e do túnel também é controlada por Job Object. Use o me
 | --- | --- | --- |
 | `DOCKPILOT_HOST` | `127.0.0.1` | Endereço de escuta |
 | `DOCKPILOT_PORT` | `8765` | Porta HTTP |
-| `DOCKPILOT_DATA_DIR` | `./data` | Diretório de `settings.json`, `profiles.json` e `dockpilot.pid` |
+| `DOCKPILOT_DATA_DIR` | `./data` | Diretório de `settings.json`, `profiles.json`, `audit.jsonl` e `dockpilot.pid` (backs de estado corrompido usam o sufixo `.corrupt`) |
 | `DOCKPILOT_DOCKER_BIN` | `docker` | Binário do Docker CLI |
 | `DOCKPILOT_AUTH` | — | Credenciais no formato `USUARIO:SENHA` (equivale a `--auth`) |
 | `DOCKPILOT_AUTH_USER` / `DOCKPILOT_AUTH_PASSWORD` | — | Alternativa separada para definir usuário e senha (ignorada se `DOCKPILOT_AUTH` existir) |
@@ -494,10 +497,13 @@ O DockPilot expõe uma API HTTP e um WebSocket (terminal). A documentação inte
 autenticação está ativa). Os arquivos do Swagger UI são servidos localmente a partir de
 `/static/vendor/swagger/` (sem CDN) e a página tem CSP própria.
 
-Rotas principais: `/api/system/*`, `/api/containers/*`, `/api/containers/{name}/files*`,
-`/api/containers/{name}/terminal/ws`, `/api/images/*` (incluindo `/api/images/store`),
-`/api/volumes/*`, `/api/networks/*`, `/api/profiles/*` e `/api/auth/*`. Todas seguem a mesma
-autenticação e proteção CSRF quando o login está ativo.
+Rotas principais: `/api/system/*` (incluindo eventos `/api/system/events/stream`, auditoria
+`/api/system/audit` e exports/restauração), `/api/containers/*`, `/api/containers/{name}/files*`
+(incluindo `PUT /api/containers/{name}/files/content` para edição de texto e
+`/logs/stream` para logs em SSE), `/api/containers/{name}/terminal/ws`,
+`/api/images/*` (incluindo `/api/images/store`), `/api/volumes/*`, `/api/networks/*`,
+`/api/profiles/*` e `/api/auth/*`. Todas seguem a mesma autenticação e proteção CSRF quando
+o login está ativo.
 
 ---
 
@@ -505,34 +511,36 @@ autenticação e proteção CSRF quando o login está ativo.
 
 ```text
 app.py                      # CLI: --tunnel, --auth/--auth-file, --allow-insecure, --install, --stop, PID e órfãos
-run.sh                      # inicializador Linux/macOS com instalação automática (venv + pip --require-hashes)
-run.ps1                     # inicializador Windows (PowerShell) que chama run.py
-run.bat                     # inicializador Windows (Prompt de Comando) que chama run.py
-run.py                      # inicializador cross-platform (venv, pip --require-hashes e app.py)
+run.sh                      # wrapper POSIX que localiza Python 3.11+ e delega o bootstrap ao run.py
+run.ps1                     # wrapper Windows (PowerShell) que valida Python 3.11+ e chama run.py
+run.bat                     # wrapper Windows (Prompt de Comando) que valida Python 3.11+ e chama run.py
+run.py                      # bootstrap cross-platform (venv, pip --require-hashes e app.py)
 requirements.txt            # 22 pacotes fixados com hashes SHA-256 (lockfile Linux/Windows)
 LICENSE                     # licença MIT
 docker_admin/
-  main.py                   # app FastAPI, login/logout, CSP com nonce, headers, limites (upload de arquivos) e erros
+  main.py                   # app FastAPI, login/logout, CSP com nonce, headers, limites (upload/edição de arquivos), auditoria e erros
   auth.py                   # sessões stateful (12h), HMAC-SHA256, middleware HTTP/WS, CSRF Origin, rate-limit e /login
+  audit.py                  # registro local de auditoria (JSONL, retenção limitada, escrita não fatal e sanitização)
   platform_compat.py        # Windows x POSIX: detecção, PID/processos Win32, taskkill, Job Objects, quoting PowerShell
   tunnel.py                 # cloudflared/cloudflared.exe fixo + SHA-256, parsing da URL e processo do túnel
   tunnel_launcher.py        # launcher POSIX com PR_SET_PDEATHSIG + execv do cloudflared
-  container_files.py        # árvore, preview, download, archive tar.gz e upload via docker exec + scripts POSIX fixos
+  container_files.py        # árvore, preview, edição/salvamento atômico, download, archive tar.gz e upload via docker exec + scripts POSIX fixos
   image_catalog.py          # catálogo offline da loja de imagens (28 itens, 87 referências, Windows/Linux/Outros)
   models.py                 # modelos Pydantic e validações
   specs.py                  # ContainerSpec <-> argumentos docker / inspect
   docker_client.py          # execução segura do Docker CLI (sem shell, buffers limitados, timeouts, locks; pipes via threads no Windows)
-  store.py                  # SettingsStore e ProfileStore (JSON atômico)
+  docker_helpers.py         # helpers puros do cliente Docker (erros, buffers, parsers e validações), reexportados por docker_client.py
+  store.py                  # SettingsStore e ProfileStore (JSON atômico; preserva estado corrompido em *.corrupt)
   runtime.py                # instâncias compartilhadas
-  api/                      # routers: system, containers, profiles, images, resources, files, terminal_ws
+  api/                      # routers: system, containers, profiles, images, resources, files, streams, terminal_ws
 static/                     # front-end SPA (JS puro + CSS próprio, xterm e Swagger vendorizados)
-  js/pages/                 # telas: visão geral, containers, editor, monitoramento, imagens (com loja), volumes, redes, configurações, ajuda
-  js/components/            # modais (limpeza, inspeção, diálogos, arquivos de containers), paleta de comandos, terminal do host
+  js/pages/                 # telas: visão geral, containers, editor, monitoramento, imagens (com loja), volumes, redes, configurações (com auditoria), ajuda
+  js/components/            # modais (limpeza, inspeção, diálogos, arquivos de containers, editor de texto), paleta de comandos, terminal do host
   css/image-store.css       # estilos da loja de imagens
 templates/index.html        # shell da SPA (meta csp-nonce)
 docs/screenshots/           # capturas de tela usadas neste README
-tests/                      # testes unitários, API, autenticação, segurança, túnel, CLI, Windows (mocks), arquivos e loja
-data/                       # settings.json, perfis e PID (gerado em tempo de execução)
+tests/                      # testes unitários, API, autenticação, segurança, túnel, CLI, Windows (mocks), arquivos, streams, auditoria e loja
+data/                       # settings.json, profiles.json, audit.jsonl e dockpilot.pid (gerado em tempo de execução)
 .tools/                     # cloudflared baixado automaticamente (gerado em tempo de execução)
 .venv/                      # ambiente Python criado automaticamente pelo run.sh/run.ps1/run.bat/run.py
 ```
@@ -545,7 +553,7 @@ data/                       # settings.json, perfis e PID (gerado em tempo de ex
 python3 -m pytest -q
 ```
 
-A suíte (**430 testes**) não precisa do daemon Docker nem de internet: cobre validações
+A suíte (**456 testes**) não precisa do daemon Docker nem de internet: cobre validações
 e endurecimento de modelos, tradução de argumentos, stores, API, autenticação (login,
 cookie/sessão, revogação, logout, redirecionamento, rate-limit, CSRF e WebSocket),
 cabeçalhos/CSP/nonce/limites HTTP, túnel (parsing de URL, confirmação de DNS via DoH com
@@ -558,7 +566,9 @@ preferências, ações em lote com lock, inspeção/prune de volumes e redes e v
 preferências de aparência) e:
 
 - **Suporte Windows (79 testes em `tests/test_windows_support.py`):** validado por mocks no Linux (sem hardware Windows real), cobrindo detecção de plataforma e dicas, quoting PowerShell, PID/processos e `--stop` via Win32 (`pid_alive` nunca usa `os.kill(pid, 0)`), `taskkill`/`TerminateProcess`, Job Objects, `--auth-file` sem checagem de modo POSIX no Windows, PID sem `chmod`, caminhos de `cloudflared.exe` e hashes das builds Windows, inicializadores `run.ps1`/`run.bat`/`run.py`, terminal ConPTY (`pywinpty`) — incluindo teardown blindado contra cancelamento do escopo anyio do `TestClient` — e pipes do CLI Docker via threads.
-- **Arquivos de containers (87 testes em `tests/test_container_files.py`):** validação de caminhos, listagem, workdir, preview texto/binário, download individual, archive `.tar.gz` (seleção, limites, symlinks ignorados), upload com conflito/`overwrite`, streaming e limites de tamanho, erros e autenticação/CSRF.
+- **Arquivos de containers (92 testes em `tests/test_container_files.py`):** validação de caminhos, listagem, workdir, preview texto/binário, edição e salvamento atômico de texto (UTF-8, permissões, conflitos e limites), download individual, archive `.tar.gz` (seleção, limites, symlinks ignorados), upload com conflito/`overwrite`, streaming e limites de tamanho, erros e autenticação/CSRF.
+- **Streams em tempo real (8 testes em `tests/test_streams.py`):** SSE de logs (`docker logs --follow`) e de eventos do Docker (`docker events`), parâmetros inválidos, falhas do daemon, normalização de eventos, autenticação/revogação de sessão e marcadores do front-end (sem polling de 2 s).
+- **Auditoria (10 testes em `tests/test_audit.py`):** mapeamento de ações e sanitização, retenção/limpeza/linhas corrompidas, escrita não fatal, filtragem de rotas, gravação sem vazar query/corpo/senhas, modo desativado, ator autenticado, endpoints e marcadores da interface.
 - **Loja de imagens (22 testes em `tests/test_image_store.py`):** catálogo offline (28 itens/87 referências, categorias Windows/Linux/Outros, unicidade), API `GET /api/images/store`, sincronização com imagens locais e marcadores do front-end (modal de detalhes com seleção de versão acessível e carga inicial do contador).
 - **Túnel e prontidão DNS (33 testes em `tests/test_tunnel.py`, mais 9 em `tests/test_tunnel_security.py`):** parsing de hostname/URL, respostas DoH (A/CNAME/AAAA), NXDOMAIN seguido de sucesso, respostas inválidas, falhas de rede e fallback para o resolvedor do sistema, callbacks `on_ready`/`on_ready_timeout`, timeout, interrupção por `stop()` e isolamento de exceções; o fluxo CLI com `cloudflared` falso usa `DOCKPILOT_TUNNEL_DNS_CHECK=0` para não depender de rede.
 
@@ -572,18 +582,19 @@ cobrindo a loja (7/7 cenários) e o navegador de arquivos (5/5 cenários), inclu
 - **Docker CLI:** execução sem `shell=True`, com `Popen` sem shell, ambiente saneado (`config.sanitized_env`), `start_new_session` e `killpg(SIGKILL)` em timeout no POSIX; no Windows, pipes lidos por threads, `CREATE_NO_WINDOW`, encerramento da árvore com `taskkill /T`/`TerminateProcess` e Job Objects. Saída e logs são capturados em buffers limitados (200 KB; logs com 400 KB preservando a cauda), há timeouts por operação (criação 120 s, pull 300 s, build 600 s, container avulso até 300 s) e rollback de recriação por ID com verificação de dono.
 - **Validação de entrada:** modelos Pydantic endurecidos (controles/newlines em `default_shell`, bind absoluto sem `:`, `extra_args` restrito a `--add-host host:ip`/`--add-host=...`, regex de `platform`, nome de volume até 128 caracteres e driver apenas `local`, limites em `build_args`, `env`, `labels`, portas, recursos etc.). O contexto de build pode ser confinado com `DOCKPILOT_BUILD_ROOT` e o Dockerfile precisa estar dentro do contexto.
 - **Concorrência e limites:** lock não-bloqueante por nome de container nas operações estruturais (create/update/delete/terminal config), nas ações individuais e em lote devolve `409` em vez de corromper estado; operações pesadas (pull/build/run avulso e prune) têm limite global de 4 simultâneas (não-bloqueante, `429`); a coleta de métricas (`docker stats`) é serializada para evitar processos acumulados; `timeout` de container avulso fica entre 1 e 300 segundos.
-- **Novos endpoints:** `/api/profiles`, `/api/system/stats`, `cleanup-preview`, `cleanup`, `backup`, `restore`, `prune`, inspeção de volumes/redes e os endpoints de arquivos (`/api/containers/{name}/files`, `/files/preview`, `/files/download`, `/files/archive`, `/files/upload`) seguem a mesma autenticação e proteção CSRF das demais rotas. Nomes de perfis/containers/volumes/redes são validados por regex; a restauração de backup aceita no máximo 200 perfis e revalida cada `ContainerSpec` e `TerminalConfig` (tudo ou nada); a limpeza exige payload explícito. O backup exportado inclui as configurações e os perfis salvos (inclusive variáveis de ambiente), por isso o arquivo baixado deve ser guardado com o mesmo cuidado das credenciais.
-- **Arquivos de containers:** operações somente em containers em execução, via `docker exec` sem shell do host e scripts POSIX fixos com argumentos posicionais; caminhos normalizados e sem traversal, symlinks e arquivos especiais não são seguidos nem compactados. Limites: listagem de até 2.000 entradas, preview de 256 KiB, upload de 8 MiB por arquivo (streaming com limite no middleware, contornando o limite global de 1 MiB apenas nessa rota), download individual de 256 MiB (respeitando `Content-Length`), archive `.tar.gz` com até 50 itens selecionados, 1.000 entradas, 500 arquivos, 32 MiB por arquivo e 64 MiB no total, profundidade máxima 32. Nomes de arquivo são validados e o conteúdo do archive é gerado pelo próprio servidor; respostas de download usam `Content-Disposition` seguro e `X-Content-Type-Options: nosniff`.
+- **Novos endpoints:** `/api/profiles`, `/api/system/stats`, `cleanup-preview`, `cleanup`, `backup`, `restore`, `prune`, `/api/system/audit`, os streams SSE `/api/containers/{name}/logs/stream` e `/api/system/events/stream`, inspeção de volumes/redes e os endpoints de arquivos (`/api/containers/{name}/files`, `/files/preview`, `/files/content`, `/files/download`, `/files/archive`, `/files/upload`) seguem a mesma autenticação e proteção CSRF das demais rotas. Nomes de perfis/containers/volumes/redes são validados por regex; a restauração de backup aceita no máximo 200 perfis e revalida cada `ContainerSpec` e `TerminalConfig` (tudo ou nada); a limpeza exige payload explícito. O backup exportado inclui as configurações e os perfis salvos (inclusive variáveis de ambiente), por isso o arquivo baixado deve ser guardado com o mesmo cuidado das credenciais.
+- **Arquivos de containers:** operações somente em containers em execução, via `docker exec` sem shell do host e scripts POSIX fixos com argumentos posicionais; caminhos normalizados e sem traversal, symlinks e arquivos especiais não são seguidos nem compactados. Limites: listagem de até 5.000 entradas, preview e edição de 2 MiB por arquivo (a edição grava em temporário com `mv` atômico, preservando permissões/dono quando possível, e aceita corpo UTF-8 de até 16 MiB apenas em `PUT /files/content`), upload de 64 MiB por arquivo em streaming (rota própria fora do limite global de corpo), download individual de 512 MiB (respeitando `Content-Length`), archive `.tar.gz` com até 100 itens selecionados, 5.000 entradas, 2.000 arquivos, 128 MiB por arquivo, 256 MiB no total e profundidade máxima 64. Nomes de arquivo são validados e o conteúdo do archive é gerado pelo próprio servidor; respostas de download usam `Content-Disposition` seguro e `X-Content-Type-Options: nosniff`.
+- **Auditoria:** ações administrativas (`POST`/`PUT`/`PATCH`/`DELETE` em `/api/*`, exceto `/api/auth/*` e a própria limpeza) são registradas em `data/audit.jsonl` com data/hora UTC, ação, método, caminho, alvo, status, ator e origem. Corpos de requisição, query strings e senhas nunca são gravados; quebras de linha/controles são removidas dos campos. O registro tem retenção limitada (`audit_max_entries`, 1–10.000, padrão 1.000), pode ser desativado (`audit_enabled`), ignora linhas inválidas na leitura e falhas de I/O nunca interrompem a requisição. `GET /api/system/audit` e `DELETE /api/system/audit` seguem a autenticação/CSRF; a limpeza não gera nova entrada.
 - **Loja de imagens:** catálogo 100% offline e somente leitura (`image_catalog.py`), exposto por `GET /api/images/store`; nenhuma referência vem do usuário para o catálogo. O pull continua usando o endpoint existente de imagens, com validação de referência, locks, limite global de operações e bloqueio de pulls duplicados na interface; o botão “Usar” só habilita a imagem quando ela está presente localmente.
 - **Autenticação:** sessões stateful em memória no formato `sid.expiry.hmac` (`sid` aleatório de 24 bytes URL-safe, HMAC-SHA256, TTL de 12 horas e `Max-Age=43200`). O cookie `dockpilot_session` é `HttpOnly`, `SameSite=Lax`, `Path=/` e `Secure` automaticamente sob HTTPS (inclusive atrás do túnel). Reiniciar o servidor invalida as sessões. O logout exige sessão válida, revoga o `sid` no servidor, apaga o cookie e fecha os WebSockets de terminal daquela sessão. O parsing do cookie é estrito (header até 8192 bytes, token até 512 bytes, 3 partes, `sid` e expiração validados). A senha é comparada em tempo constante.
-- **Rate-limit e corpo do login:** no máximo 5 falhas por IP e 100 falhas globais a cada 300 segundos (`429` com `Retry-After`); `CF-Connecting-IP` só é aceito quando o par TCP é loopback (túnel/proxy local), e as tentativas são registradas em log. O login aceita no máximo 8 KiB de corpo (declarado ou em streaming; acima disso `400`). Demais requisições têm limite global de 1 MiB (`413`).
+- **Rate-limit e corpo do login:** no máximo 5 falhas por IP e 100 falhas globais a cada 300 segundos (`429` com `Retry-After`); `CF-Connecting-IP` só é aceito quando o par TCP é loopback (túnel/proxy local), e as tentativas são registradas em log. O login aceita no máximo 8 KiB de corpo (declarado ou em streaming; acima disso `400`). Demais requisições têm limite global de 1 MiB (`413`), com exceções por rota: `PUT /api/containers/{name}/files/content` aceita até 16 MiB e `/files/upload` usa streaming com limite próprio de 64 MiB.
 - **CSRF e WebSocket:** métodos mutantes (`POST`/`PUT`/`PATCH`/`DELETE`) validam `Origin` (ou `Referer` na ausência) contra o `Host`; origens cruzadas recebem `403`. Requisições sem `Origin` nem `Referer` (curl/testes) são aceitas. O WebSocket do terminal valida `Host` e `Origin` antes do `accept` (allowlist: `localhost`, IPs literais, `*.trycloudflare.com` e `DOCKPILOT_ALLOWED_HOSTS`), fechando com `1008` quando inválido, e exige sessão válida (`4401`). O logout não é rota pública.
 - **Cabeçalhos e CSP:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Permissions-Policy` restritiva, HSTS (`max-age=31536000; includeSubDomains`) quando a requisição é HTTPS (direta ou via `X-Forwarded-Proto: https`), `Cache-Control: no-store` em `/api/*`, `/login` e `/api/docs`. A CSP do app usa `script-src 'self'` (sem inline/eval), `style-src 'self' 'nonce-…'` com nonce aleatório por resposta para os `<style>` dinâmicos do xterm.js, `style-src-attr 'unsafe-inline'` para atributos de estilo do app, `connect-src 'self' ws://host wss://host` restrito ao próprio host, `img-src 'self' data:`, `object-src`/`frame-src`/`worker-src 'none'`, `frame-ancestors 'none'`, `base-uri 'self'` e `form-action 'self'`. `/login` tem CSP própria sem inline e CSS externo (`/static/css/login.css`). `/api/docs` tem CSP própria com assets locais. `Referrer-Policy` é `same-origin` em `/` e `/login` (para o navegador enviar `Origin` válido nos formulários same-origin; cross-origin continua sem referrer) e `no-referrer` nas demais respostas.
 - **Erros:** erros internos respondem `500` genérico com `error_id` (detalhes só no log do servidor); `DockerError` não expõe detalhes do daemon por padrão (use `DOCKPILOT_DEBUG_ERRORS=1` apenas em desenvolvimento). O terminal devolve mensagens genéricas e saneia variáveis de ambiente.
 - **Terminal web:** limite global de 4 sessões simultâneas (`4429`), timeout de inatividade de 30 minutos (`4408`), frame máximo de 64 KiB (`1009`), fila de saída de 32 blocos com pausa/retomada da leitura do PTY, buffer de escrita limitado a 256 KiB, descritor non-blocking, revalidação periódica da sessão e fechamento imediato em logout/revogação (`4401`). O shell é validado e o ambiente é saneado.
 - **Front-end:** helpers escapam HTML por padrão (`escapeHtml`/`rawHtml`/`trustedHtml`), números coagidos com `safeInt`, segredos mascarados em env/labels/logs/inspeções com revelar/ocultar (cópia preserva o valor integral) e guarda contra redirecionamentos duplicados em respostas `401` concorrentes.
 - **Cadeia de suprimentos:** `requirements.txt` fixa **22 pacotes** com **622 hashes** SHA-256 e o `run.sh`/`run.ps1`/`run.bat`/`run.py` instalam com `pip --require-hashes`; `pywinpty==3.1.2` é condicional (`sys_platform == "win32"`, com hashes das wheels Windows) e `uvloop` fica fora do Windows. O `cloudflared`/`cloudflared.exe` é baixado de release fixa (`2026.12.2`) com SHA-256 oficial por plataforma (incluindo `cloudflared-windows-amd64.exe` e `cloudflared-windows-386.exe`) e nunca é executado a partir do `PATH` sem override explícito.
-- **Dados e operação:** escrita atômica dos arquivos de dados em `DOCKPILOT_DATA_DIR`; confirmação para ações destrutivas (configurável nas Configurações); bind externo sem login só com `--allow-insecure` explícito; `--auth-file` exige arquivo regular de até 4096 bytes, com permissão `0600` no Linux e ACL NTFS restrita recomendada no Windows (onde não há bits POSIX de grupo/outros).
+- **Dados e operação:** escrita atômica dos arquivos de dados em `DOCKPILOT_DATA_DIR`; se `settings.json` ou `profiles.json` estiverem corrompidos, o carregamento faz fallback seguro e o conteúdo inválido é preservado em `<arquivo>.corrupt` antes de ser sobrescrito; o registro de auditoria tem retenção configurável e nunca bloqueia a operação; confirmação para ações destrutivas (configurável nas Configurações); bind externo sem login só com `--allow-insecure` explícito; `--auth-file` exige arquivo regular de até 4096 bytes, com permissão `0600` no Linux e ACL NTFS restrita recomendada no Windows (onde não há bits POSIX de grupo/outros).
 - **Privilégio:** o terminal executa comandos com o mesmo privilégio do usuário do daemon Docker; use apenas com usuários autorizados. Quem tiver a URL pública e as credenciais terá controle total do Docker desta máquina.
 
 ---
@@ -623,8 +634,11 @@ Instale Python 3.11 ou superior. No Windows, marque **“Add python.exe to PATH�
 instalação ou use o launcher `py -3`.
 
 **Onde ficam meus dados e configurações?**
-Em `data/` (ou em `DOCKPILOT_DATA_DIR`): `settings.json`, `profiles.json` e `dockpilot.pid`.
-Faça backup pela própria interface em **Configurações → Backup**.
+Em `data/` (ou em `DOCKPILOT_DATA_DIR`): `settings.json`, `profiles.json`, `audit.jsonl` e
+`dockpilot.pid`. Se um arquivo de estado for corrompido, o DockPilot usa o fallback seguro e
+preserva o original como `<arquivo>.corrupt` antes de sobrescrever. Faça backup pela própria
+interface em **Configurações → Backup**; o registro de auditoria pode ser visualizado e
+limpo em **Configurações → Registro de auditoria**.
 
 **Esqueci a senha do túnel ou do login.**
 A senha gerada automaticamente aparece apenas no banner local ao iniciar. Se você definiu

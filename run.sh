@@ -1,52 +1,33 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+# Wrapper POSIX fino: toda a inicializacao (venv, dependencias e app.py)
+# fica centralizada em run.py (compartilhado com run.ps1 e run.bat).
+set -eu
 
-cd "$(dirname "$0")"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$SCRIPT_DIR" || exit 1
 
-VENV_DIR="${DOCKPILOT_VENV:-.venv}"
-PYTHON_BIN="${PYTHON:-python3}"
-
-have_deps() {
-  "$1" -c "import fastapi, uvicorn, pydantic" >/dev/null 2>&1
+check_python() {
+  "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
 }
 
-if [ -x "$VENV_DIR/bin/python" ]; then
-  PY="$VENV_DIR/bin/python"
+PY=""
+if [ -n "${PYTHON:-}" ]; then
+  if check_python "$PYTHON"; then
+    PY="$PYTHON"
+  fi
 else
-  PY="$PYTHON_BIN"
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && check_python "$candidate"; then
+      PY="$candidate"
+      break
+    fi
+  done
 fi
 
-skip_install=0
-for arg in "$@"; do
-  case "$arg" in
-    --stop|-h|--help) skip_install=1 ;;
-  esac
-done
-
-if [ "$skip_install" -eq 0 ] && ! have_deps "$PY"; then
-  echo "Preparando o ambiente Python (instalação automática em $VENV_DIR)…"
-  if [ ! -x "$VENV_DIR/bin/python" ]; then
-    if "$PYTHON_BIN" -m venv "$VENV_DIR" 2>/dev/null; then
-      PY="$VENV_DIR/bin/python"
-    elif have_deps "$PYTHON_BIN"; then
-      PY="$PYTHON_BIN"
-    else
-      echo "Não foi possível criar a venv. No Debian/Ubuntu instale: sudo apt install python3-venv" >&2
-      exit 1
-    fi
-  fi
-  if [ "$PY" = "$VENV_DIR/bin/python" ]; then
-    if ! "$PY" -m pip install --quiet --require-hashes -r requirements.txt; then
-      echo "Falha ao instalar as dependências Python. Verifique sua conexão com a internet e tente novamente." >&2
-      exit 1
-    fi
-  fi
-fi
-
-if [ "$skip_install" -eq 0 ] && ! have_deps "$PY"; then
-  echo "Dependências Python ausentes. Execute manualmente:" >&2
-  echo "  $PYTHON_BIN -m venv .venv && .venv/bin/pip install --require-hashes -r requirements.txt" >&2
+if [ -z "$PY" ]; then
+  echo "DockPilot requer Python 3.11 ou superior, mas nenhuma versao compativel foi encontrada." >&2
+  echo "Instale uma versao atual em https://www.python.org/downloads/ e tente novamente." >&2
   exit 1
 fi
 
-exec "$PY" app.py "$@"
+exec "$PY" "$SCRIPT_DIR/run.py" "$@"

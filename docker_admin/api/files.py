@@ -15,6 +15,30 @@ router = APIRouter(prefix="/api/containers", tags=["container-files"])
 logger = logging.getLogger("dockpilot.files")
 
 
+class FileContentPayload(BaseModel):
+    path: str = Field(min_length=1)
+    content: str
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Caminho inválido.")
+        try:
+            return cf.normalize_container_path(value, allow_root=False, label="Caminho")
+        except DockerError as exc:
+            raise ValueError(exc.message) from exc
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Conteúdo inválido.")
+        if "\x00" in value:
+            raise ValueError("O conteúdo contém caracteres inválidos (byte nulo).")
+        return value
+
+
 class ArchivePayload(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=cf.MAX_ARCHIVE_SELECTION)
 
@@ -55,6 +79,11 @@ def list_files(name: str, path: str = Query(default="/")) -> dict:
 @router.get("/{name}/files/preview")
 def preview_file(name: str, path: str = Query(...)) -> dict:
     return cf.preview_file(name, path)
+
+
+@router.put("/{name}/files/content")
+def save_file_content(name: str, payload: FileContentPayload) -> dict:
+    return cf.write_text_file(name, payload.path, payload.content)
 
 
 @router.get("/{name}/files/download")
