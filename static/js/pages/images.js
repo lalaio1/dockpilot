@@ -83,6 +83,24 @@ const BUILD_TEMPLATES = {
   },
 };
 
+const BUILD_CONTEXT_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+const BUILD_DOCKERFILE_MAX_BYTES = 256 * 1024;
+
+function buildUtf8Bytes(value) {
+  const text = String(value ?? "");
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(text).length;
+  return unescape(encodeURIComponent(text)).length;
+}
+
+function hasInvalidDockerfileControl(value) {
+  for (const ch of String(value ?? "")) {
+    if (ch === "\n" || ch === "\r" || ch === "\t") continue;
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
 function buildLine(value, maxLen = 512) {
   return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, maxLen);
 }
@@ -1638,6 +1656,11 @@ export async function imagesPage(ctx) {
       labels: [{ key: "", value: "" }],
     };
     let history = loadBuildHistory();
+    let contextSource = "server";
+    let managedContext = null;
+    let uploadController = null;
+    let uploadInProgress = false;
+    let cloning = false;
 
     const modal = openModal({
       title: "Construir imagem",
@@ -1645,6 +1668,9 @@ export async function imagesPage(ctx) {
       iconName: "wrench",
       size: "modal-xl",
       className: "build-modal",
+      onClose: () => {
+        cleanupBuildContext();
+      },
       body: `
         <div class="modal-stack build-modal-stack">
           <div class="js-build-alert"></div>
@@ -1665,14 +1691,75 @@ export async function imagesPage(ctx) {
                     <input id="build-platform" class="input mono" placeholder="ex.: linux/amd64" autocomplete="off" spellcheck="false">
                   </div>
                   <div class="field full">
+                    <span class="field-label">Origem do contexto <span class="req">*</span></span>
+                    <div class="build-source-selector" role="radiogroup" aria-label="Origem do contexto do build">
+                      <label class="build-source-option">
+                        <input type="radio" name="build-context-source" value="server" checked>
+                        <span>${icon("folder", 14)} Servidor</span>
+                      </label>
+                      <label class="build-source-option">
+                        <input type="radio" name="build-context-source" value="upload">
+                        <span>${icon("upload", 14)} Upload .tar.gz</span>
+                      </label>
+                      <label class="build-source-option">
+                        <input type="radio" name="build-context-source" value="git">
+                        <span>${icon("globe", 14)} Git</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="field full build-source-pane js-build-server-context" data-build-pane="server">
                     <label for="build-context">Diretório de contexto <span class="req">*</span></label>
                     <input id="build-context" class="input mono" placeholder="ex.: /home/usuario/projeto ou ./meu-projeto" autocomplete="off" spellcheck="false">
                     <div class="hint">Caminho no servidor onde o DockPilot está rodando. Caminhos relativos partem da pasta do DockPilot.</div>
                   </div>
+                  <div class="field full build-source-pane" data-build-pane="upload" hidden>
+                    <label for="build-context-file">Arquivo .tar.gz do contexto <span class="req">*</span></label>
+                    <div class="build-upload-row">
+                      <input id="build-context-file" class="input build-file-input" type="file" accept=".tar.gz,.tgz,application/gzip,application/x-gzip">
+                      <button type="button" class="btn btn-secondary btn-sm" data-build-action="upload-context">${icon("upload", 14)} Enviar contexto</button>
+                      <button type="button" class="btn btn-ghost btn-sm" data-build-action="cancel-upload" hidden>Cancelar</button>
+                    </div>
+                    <div class="build-upload-progress" hidden>
+                      <div class="build-upload-track"><div class="build-upload-bar js-build-upload-bar"></div></div>
+                      <div class="hint js-build-upload-progress-text"></div>
+                    </div>
+                    <div class="hint">Envie um .tar.gz de até 64 MiB (sem links). O contexto é temporário, dura 6 horas e é descartado ao fechar o modal.</div>
+                    <div class="js-build-upload-alert"></div>
+                  </div>
+                  <div class="field full build-source-pane" data-build-pane="git" hidden>
+                    <div class="form-grid">
+                      <div class="field full">
+                        <label for="build-context-git-url">URL do repositório Git <span class="req">*</span></label>
+                        <input id="build-context-git-url" class="input mono" placeholder="https://github.com/usuario/repositorio.git" autocomplete="off" spellcheck="false">
+                      </div>
+                      <div class="field full">
+                        <label for="build-context-git-ref">Referência (branch ou tag) <span class="optional">opcional</span></label>
+                        <input id="build-context-git-ref" class="input mono" placeholder="ex.: main ou feature/minha-branch" autocomplete="off" spellcheck="false">
+                      </div>
+                    </div>
+                    <div class="build-upload-row">
+                      <button type="button" class="btn btn-secondary btn-sm" data-build-action="clone-context">${icon("globe", 14)} Clonar repositório</button>
+                    </div>
+                    <div class="hint">Somente URLs http:// ou https://, sem credenciais, query string ou fragmento. Clone raso com limite de 120 s.</div>
+                    <div class="js-build-git-alert"></div>
+                  </div>
+                  <div class="field full build-managed js-build-managed" hidden>
+                    <div class="build-managed-head">
+                      <strong>Contexto gerenciado</strong>
+                      <span class="hint">Temporário · expira em até 6 horas</span>
+                    </div>
+                    <div class="js-build-managed-summary"></div>
+                    <div class="js-build-managed-alert"></div>
+                    <div class="field full js-build-dockerfile-editor">
+                      <label for="build-dockerfile-editor">Dockerfile no navegador <span class="optional">opcional</span></label>
+                      <textarea id="build-dockerfile-editor" class="textarea mono build-dockerfile-editor" rows="8" placeholder="FROM alpine:3.20&#10;RUN apk add --no-cache ..." spellcheck="false" autocomplete="off"></textarea>
+                      <div class="hint">Se preenchido, o conteúdo é gravado no contexto antes do build. Deixe em branco para usar o Dockerfile enviado.</div>
+                    </div>
+                  </div>
                   <div class="field full">
                     <label for="build-dockerfile">Dockerfile <span class="optional">opcional</span></label>
                     <input id="build-dockerfile" class="input mono" placeholder="Dockerfile (padrão na raiz do contexto)" autocomplete="off" spellcheck="false">
-                    <div class="hint">Relativo ao contexto ou absoluto.</div>
+                    <div class="hint">Relativo ao contexto ou absoluto (no contexto gerenciado, use caminho relativo).</div>
                   </div>
                 </div>
               </section>
@@ -1788,6 +1875,21 @@ export async function imagesPage(ctx) {
     const alertBox = $m(".js-build-alert");
     const tagInput = $m("#build-tag");
     const contextInput = $m("#build-context");
+    const contextFileInput = $m("#build-context-file");
+    const gitUrlInput = $m("#build-context-git-url");
+    const gitRefInput = $m("#build-context-git-ref");
+    const uploadButton = $m('[data-build-action="upload-context"]');
+    const cancelUploadButton = $m('[data-build-action="cancel-upload"]');
+    const cloneButton = $m('[data-build-action="clone-context"]');
+    const uploadAlert = $m(".js-build-upload-alert");
+    const gitAlert = $m(".js-build-git-alert");
+    const managedAlert = $m(".js-build-managed-alert");
+    const managedBox = $m(".js-build-managed");
+    const managedSummary = $m(".js-build-managed-summary");
+    const uploadProgressBox = $m(".build-upload-progress");
+    const uploadProgressBar = $m(".js-build-upload-bar");
+    const uploadProgressText = $m(".js-build-upload-progress-text");
+    const dockerfileEditor = $m("#build-dockerfile-editor");
     const dockerfileInput = $m("#build-dockerfile");
     const platformInput = $m("#build-platform");
     const noCacheInput = $m("#build-no-cache");
@@ -1809,6 +1911,249 @@ export async function imagesPage(ctx) {
     const closeBtn = modal.foot.querySelector("[data-modal-close]");
     let running = false;
 
+    function deleteContextBestEffort(contextId) {
+      if (!contextId || typeof api.images.deleteContext !== "function") return;
+      Promise.resolve()
+        .then(() => api.images.deleteContext(contextId))
+        .catch(() => {});
+    }
+
+    function cleanupBuildContext() {
+      if (uploadController) {
+        const controller = uploadController;
+        uploadController = null;
+        uploadInProgress = false;
+        try { controller.abort(); } catch { /* ignore */ }
+      }
+      const current = managedContext;
+      managedContext = null;
+      if (current?.context_id) deleteContextBestEffort(current.context_id);
+    }
+
+    function renderUploadProgress(progress, file, complete = false) {
+      if (uploadProgressBox) uploadProgressBox.hidden = false;
+      const percent = Math.min(100, Math.max(0, Math.round(Number(progress?.percent) || 0)));
+      if (uploadProgressBar) uploadProgressBar.style.width = `${percent}%`;
+      if (uploadProgressText) {
+        const loaded = Math.max(0, Number(progress?.loaded) || 0);
+        const total = Math.max(
+          0,
+          Number(progress?.total) || (Number.isFinite(file?.size) ? Number(file.size) : 0)
+        );
+        uploadProgressText.textContent = complete
+          ? "Upload concluído."
+          : `Enviando ${file?.name || "contexto"}… ${percent}% (${formatBytes(loaded)} de ${formatBytes(total)})`;
+      }
+    }
+
+    function renderManagedContext() {
+      const managed = contextSource !== "server";
+      const serverPane = $m(".js-build-server-context");
+      if (serverPane) serverPane.hidden = managed;
+      modal.body.querySelectorAll("[data-build-pane]").forEach((pane) => {
+        if (pane.dataset.buildPane === "server") return;
+        pane.hidden = pane.dataset.buildPane !== contextSource;
+      });
+      if (managedBox) managedBox.hidden = !managed;
+      if (!managedSummary) return;
+      if (!managedContext) {
+        managedSummary.innerHTML = `<div class="build-context-empty">Nenhum contexto gerenciado ativo. Envie um arquivo .tar.gz ou clone um repositório Git.</div>`;
+        return;
+      }
+      const sourceLabel = managedContext.source === "git" ? "Git" : "Upload .tar.gz";
+      const badges = [
+        `<span class="badge badge-slate">${esc(String(managedContext.files ?? 0))} arquivo(s)</span>`,
+        `<span class="badge badge-slate">${esc(formatBytes(Number(managedContext.bytes) || 0))}</span>`,
+        managedContext.has_dockerfile
+          ? `<span class="badge badge-green">Dockerfile incluído</span>`
+          : `<span class="badge badge-slate">Sem Dockerfile</span>`,
+      ];
+      const expires = managedContext.expires_at ? formatDate(managedContext.expires_at) : "";
+      managedSummary.innerHTML = `
+        <div class="build-context-card" role="status">
+          <div class="build-context-card-main">
+            <span class="eyebrow">Contexto gerenciado · ${esc(sourceLabel)}</span>
+            <strong>${esc(managedContext.label || managedContext.context_id || "contexto")}</strong>
+            <div class="build-context-meta">
+              <code>${esc(managedContext.context_id || "")}</code>
+              ${badges.join("")}
+              ${expires ? `<span class="build-context-expiry">${icon("clock", 12)} ${esc(expires)}</span>` : ""}
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-build-action="discard-context">${icon("trash", 13)} Descartar</button>
+        </div>`;
+    }
+
+    function setManagedContext(payload) {
+      const previous = managedContext;
+      managedContext = payload && typeof payload === "object" ? { ...payload } : null;
+      if (
+        previous?.context_id
+        && previous.context_id !== managedContext?.context_id
+      ) {
+        deleteContextBestEffort(previous.context_id);
+      }
+      if (dockerfileEditor) {
+        const content = managedContext?.dockerfile_content;
+        dockerfileEditor.value = typeof content === "string" ? content : "";
+        if (managedContext?.context_id) {
+          dockerfileEditor.dataset.contextId = managedContext.context_id;
+        } else {
+          delete dockerfileEditor.dataset.contextId;
+        }
+      }
+      showInlineAlert(managedAlert, "");
+      renderManagedContext();
+      updatePreview();
+    }
+
+    function setContextSource(source) {
+      contextSource = ["server", "upload", "git"].includes(source) ? source : "server";
+      modal.body.querySelectorAll('input[name="build-context-source"]').forEach((input) => {
+        input.checked = input.value === contextSource;
+      });
+      renderManagedContext();
+      updatePreview();
+    }
+
+    async function discardManagedContext() {
+      showInlineAlert(managedAlert, "");
+      if (uploadInProgress) {
+        showInlineAlert(
+          managedAlert,
+          "Aguarde o upload terminar ou cancele antes de descartar o contexto.",
+          "warning"
+        );
+        return;
+      }
+      const current = managedContext;
+      if (!current?.context_id) return;
+      try {
+        await api.images.deleteContext(current.context_id);
+      } catch (error) {
+        if (error?.status !== 404) {
+          showInlineAlert(
+            managedAlert,
+            error?.message || "Falha ao descartar o contexto.",
+            "error",
+            error?.hint || ""
+          );
+          return;
+        }
+      }
+      if (managedContext?.context_id === current.context_id) {
+        managedContext = null;
+        if (dockerfileEditor) {
+          dockerfileEditor.value = "";
+          delete dockerfileEditor.dataset.contextId;
+        }
+      }
+      renderManagedContext();
+      updatePreview();
+      showInlineAlert(managedAlert, "Contexto descartado.", "info");
+    }
+
+    async function startUpload() {
+      showInlineAlert(uploadAlert, "");
+      if (uploadInProgress) return;
+      const file = contextFileInput?.files?.[0];
+      if (!file) {
+        showInlineAlert(uploadAlert, "Selecione um arquivo .tar.gz para enviar.", "error");
+        contextFileInput?.focus?.();
+        return;
+      }
+      if (Number(file.size) > BUILD_CONTEXT_MAX_UPLOAD_BYTES) {
+        showInlineAlert(uploadAlert, "O arquivo excede o limite de 64 MiB.", "error");
+        return;
+      }
+      const controller = new AbortController();
+      uploadController = controller;
+      uploadInProgress = true;
+      if (uploadButton) setButtonLoading(uploadButton, true, "Enviando…");
+      if (cancelUploadButton) cancelUploadButton.hidden = false;
+      renderUploadProgress({ loaded: 0, total: file.size, percent: 0 }, file);
+      try {
+        const res = await api.images.uploadBuildContext(file, {
+          filename: file.name,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (uploadController === controller) renderUploadProgress(progress, file);
+          },
+        });
+        if (controller.signal.aborted) return;
+        if (modal.closed) {
+          deleteContextBestEffort(res?.context_id);
+          return;
+        }
+        setManagedContext(res);
+        renderUploadProgress({ loaded: file.size, total: file.size, percent: 100 }, file, true);
+        showInlineAlert(
+          uploadAlert,
+          `Contexto pronto: ${res?.label || "upload"} (${res?.files ?? 0} arquivo(s), ${formatBytes(Number(res?.bytes) || 0)}).`,
+          "info"
+        );
+        if (contextFileInput) contextFileInput.value = "";
+      } catch (error) {
+        if (error?.name === "AbortError") {
+          if (!modal.closed) showInlineAlert(uploadAlert, "Upload cancelado.", "warning");
+        } else if (!modal.closed) {
+          showInlineAlert(
+            uploadAlert,
+            error?.message || "Falha ao enviar o contexto.",
+            "error",
+            error?.hint || ""
+          );
+        }
+      } finally {
+        if (uploadController === controller) {
+          uploadController = null;
+          uploadInProgress = false;
+        }
+        if (uploadButton) setButtonLoading(uploadButton, false);
+        if (cancelUploadButton) cancelUploadButton.hidden = true;
+      }
+    }
+
+    async function cloneContext() {
+      showInlineAlert(gitAlert, "");
+      if (cloning) return;
+      const url = gitUrlInput?.value.trim() || "";
+      const ref = gitRefInput?.value.trim() || "";
+      if (!url) {
+        showInlineAlert(gitAlert, "Informe a URL do repositório Git.", "error");
+        gitUrlInput?.focus?.();
+        return;
+      }
+      if (!/^https?:\/\//i.test(url)) {
+        showInlineAlert(gitAlert, "A URL do repositório deve usar http:// ou https://.", "error");
+        gitUrlInput?.focus?.();
+        return;
+      }
+      cloning = true;
+      if (cloneButton) setButtonLoading(cloneButton, true, "Clonando…");
+      try {
+        const res = await api.images.createGitContext({ url, ref });
+        if (modal.closed) {
+          deleteContextBestEffort(res?.context_id);
+          return;
+        }
+        setManagedContext(res);
+        showInlineAlert(gitAlert, `Repositório clonado: ${res?.label || url}.`, "info");
+      } catch (error) {
+        if (!modal.closed) {
+          showInlineAlert(
+            gitAlert,
+            error?.message || "Falha ao clonar o repositório Git.",
+            "error",
+            error?.hint || ""
+          );
+        }
+      } finally {
+        cloning = false;
+        if (cloneButton) setButtonLoading(cloneButton, false);
+      }
+    }
+
     function renderKv(kind) {
       const host = kind === "args" ? argsHost : labelsHost;
       if (!host) return;
@@ -1825,10 +2170,16 @@ export async function imagesPage(ctx) {
     }
 
     function currentBuildForm() {
+      const managed = contextSource !== "server";
+      const contextId = managed ? String(managedContext?.context_id || "") : "";
       return {
         tag: tagInput.value.trim(),
-        context: contextInput.value.trim(),
+        context: managed ? contextId : contextInput.value.trim(),
+        contextId,
+        managed,
+        source: contextSource,
         dockerfile: dockerfileInput.value.trim(),
+        dockerfileContent: managed ? String(dockerfileEditor?.value || "") : "",
         platform: platformInput.value.trim(),
         noCache: noCacheInput.checked,
         pull: pullInput.checked,
@@ -1897,10 +2248,11 @@ export async function imagesPage(ctx) {
       historyHost.innerHTML = history.map((entry, idx) => {
         const date = entry.createdAt ? formatDate(entry.createdAt) : "";
         const badges = historyBadgeHtml(entry);
+        const contextLabel = entry.context || "(contexto gerenciado)";
         return `<button type="button" class="build-history-item" data-build-history="${idx}" title="Reutilizar configuração">
           <span class="build-history-main">
             <strong>${esc(entry.tag)}</strong>
-            <span class="build-history-context">${esc(entry.context)}</span>
+            <span class="build-history-context">${esc(contextLabel)}</span>
           </span>
           <span class="build-history-meta">
             ${badges}
@@ -1913,6 +2265,7 @@ export async function imagesPage(ctx) {
     function loadHistoryEntry(idx) {
       const entry = history[idx];
       if (!entry) return;
+      if (contextSource !== "server") setContextSource("server");
       tagInput.value = entry.tag;
       contextInput.value = entry.context;
       dockerfileInput.value = entry.dockerfile;
@@ -1997,14 +2350,54 @@ export async function imagesPage(ctx) {
       ) {
         return { error: "Referência de imagem inválida (sem espaços).", focus: tagInput };
       }
-      if (!form.context) {
-        return { error: "Informe o diretório de contexto do build.", focus: contextInput };
-      }
-      if (form.context.length > 4096 || /[\x00-\x1f\x7f]/.test(form.context)) {
-        return { error: "Caminho de contexto inválido.", focus: contextInput };
+      if (form.managed) {
+        if (!form.contextId) {
+          if (form.source === "git") {
+            return { error: "Clone um repositório Git para preparar o contexto do build.", focus: gitUrlInput };
+          }
+          return { error: "Envie um arquivo .tar.gz para preparar o contexto do build.", focus: contextFileInput };
+        }
+        if (form.source === "server") {
+          return { error: "Selecione uma origem de contexto gerenciado válida.", focus: contextInput };
+        }
+      } else {
+        if (!form.context) {
+          return { error: "Informe o diretório de contexto do build.", focus: contextInput };
+        }
+        if (form.context.length > 4096 || /[\x00-\x1f\x7f]/.test(form.context)) {
+          return { error: "Caminho de contexto inválido.", focus: contextInput };
+        }
       }
       if (form.dockerfile.length > 4096 || /[\x00-\x1f\x7f]/.test(form.dockerfile)) {
         return { error: "Caminho do Dockerfile inválido.", focus: dockerfileInput };
+      }
+      if (form.managed && form.dockerfile) {
+        const normalizedDockerfile = form.dockerfile.replace(/^\.\//, "");
+        if (
+          normalizedDockerfile.startsWith("/")
+          || /^[A-Za-z]:/.test(normalizedDockerfile)
+          || normalizedDockerfile.includes("\\")
+          || normalizedDockerfile.split("/").some((part) => !part || part === "." || part === "..")
+        ) {
+          return {
+            error: "No contexto gerenciado, use um Dockerfile com caminho relativo dentro do contexto.",
+            focus: dockerfileInput,
+          };
+        }
+      }
+      if (form.managed && form.dockerfileContent && form.dockerfileContent.trim()) {
+        if (buildUtf8Bytes(form.dockerfileContent) > BUILD_DOCKERFILE_MAX_BYTES) {
+          return {
+            error: "O conteúdo do Dockerfile excede o limite de 256 KiB.",
+            focus: dockerfileEditor,
+          };
+        }
+        if (hasInvalidDockerfileControl(form.dockerfileContent)) {
+          return {
+            error: "O conteúdo do Dockerfile contém caracteres de controle inválidos.",
+            focus: dockerfileEditor,
+          };
+        }
       }
       if (
         form.platform
@@ -2172,6 +2565,13 @@ export async function imagesPage(ctx) {
         no_cache: form.noCache,
         platform: form.platform,
       };
+      if (form.managed) {
+        payload.context = "";
+        payload.context_id = form.contextId;
+        if (form.dockerfileContent && form.dockerfileContent.trim()) {
+          payload.dockerfile_content = form.dockerfileContent;
+        }
+      }
       if (form.target) payload.target = form.target;
       if (Object.keys(validated.labels).length) payload.labels = validated.labels;
       if (form.pull) payload.pull = true;
@@ -2298,6 +2698,7 @@ export async function imagesPage(ctx) {
     renderKv("args");
     renderKv("labels");
     renderHistory();
+    setContextSource("server");
     updatePreview();
     setTimeout(() => tagInput.focus(), 100);
 
@@ -2323,6 +2724,14 @@ export async function imagesPage(ctx) {
     modal.body.addEventListener("change", (event) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
+      if (target.matches('input[name="build-context-source"]')) {
+        setContextSource(target.value);
+        return;
+      }
+      if (target.matches("#build-context-file")) {
+        showInlineAlert(uploadAlert, "");
+        return;
+      }
       if (target.matches("#build-no-cache, #build-pull")) updatePreview();
     });
 
@@ -2363,6 +2772,22 @@ export async function imagesPage(ctx) {
         }
         return;
       }
+      if (action === "upload-context") {
+        startUpload();
+        return;
+      }
+      if (action === "cancel-upload") {
+        try { uploadController?.abort(); } catch { /* ignore */ }
+        return;
+      }
+      if (action === "clone-context") {
+        cloneContext();
+        return;
+      }
+      if (action === "discard-context") {
+        discardManagedContext();
+        return;
+      }
       if (action === "clear-history") {
         saveBuildHistory([]);
         renderHistory();
@@ -2377,6 +2802,11 @@ export async function imagesPage(ctx) {
       if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       if (!(target instanceof Element)) return;
+      if (target.matches("#build-context-git-url, #build-context-git-ref")) {
+        event.preventDefault();
+        if (!event.repeat) cloneContext();
+        return;
+      }
       if (
         target.matches(
           "#build-tag, #build-context, #build-dockerfile, #build-platform, #build-target, #build-network, #build-no-cache-filter, #build-cache-to"

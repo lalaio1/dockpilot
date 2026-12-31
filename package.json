@@ -1,0 +1,15 @@
+{
+  "name": "dockpilot",
+  "version": "1.4.1",
+  "private": true,
+  "description": "DockPilot — testes de frontend (Node.js) e E2E (Playwright)",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/js/*.test.js",
+    "test:e2e": "node --test tests/e2e/*.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.55.0"
+  }
+}

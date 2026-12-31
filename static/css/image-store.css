@@ -1198,6 +1198,235 @@
   display: none;
 }
 
+/* Contexto gerenciado: upload .tar.gz, Git e editor de Dockerfile */
+.build-modal [hidden] {
+  display: none !important;
+}
+
+.build-source-selector {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.build-source-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.build-source-option input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.build-source-option span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(8, 8, 11, 0.55);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+
+.build-source-option span svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.build-source-option:hover span {
+  border-color: rgba(var(--accent-rgb), 0.32);
+  color: var(--text);
+}
+
+.build-source-option input:checked + span {
+  border-color: rgba(var(--accent-rgb), 0.5);
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--accent-3);
+}
+
+.build-source-option input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.build-source-pane {
+  min-width: 0;
+}
+
+.build-upload-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.build-file-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  height: 36px;
+  padding: 6px 9px;
+  background-color: rgba(8, 8, 11, 0.85);
+  font-size: 12px;
+}
+
+.build-upload-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.build-upload-track {
+  height: 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(8, 8, 11, 0.8);
+  overflow: hidden;
+}
+
+.build-upload-bar {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.7), var(--accent));
+  transition: width 0.16s ease;
+}
+
+.build-upload-progress .hint {
+  margin: 0;
+  font-size: 11.2px;
+}
+
+.build-managed {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(10, 10, 14, 0.42);
+  min-width: 0;
+}
+
+.build-managed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.build-managed-head strong {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.build-managed-head .hint {
+  margin: 0;
+  font-size: 11px;
+}
+
+.build-context-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px;
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
+  border-radius: 11px;
+  background: rgba(var(--accent-rgb), 0.06);
+}
+
+.build-context-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.build-context-card-main strong {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.build-context-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.build-context-meta code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--accent-3);
+}
+
+.build-context-meta .badge {
+  padding: 2px 7px;
+  font-size: 10px;
+}
+
+.build-context-expiry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.8px;
+  color: var(--text-3);
+}
+
+.build-context-expiry svg {
+  width: 12px;
+  height: 12px;
+}
+
+.build-context-empty {
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--text-3);
+  font-size: 11.8px;
+  text-align: center;
+}
+
+.build-managed .js-build-dockerfile-editor {
+  gap: 5px;
+}
+
+.build-dockerfile-editor {
+  width: 100%;
+  min-height: 150px;
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.55;
+  background-color: rgba(8, 8, 11, 0.85);
+  tab-size: 2;
+}
+
 /* --------------------------------------------------------------------------
    Responsividade
    -------------------------------------------------------------------------- */
@@ -1246,6 +1475,10 @@
     max-width: none;
     overflow-wrap: anywhere;
     white-space: normal;
+  }
+
+  .build-source-selector {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1317,6 +1550,15 @@
 
   .build-success {
     flex-direction: column;
+  }
+
+  .build-context-card {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .build-file-input {
+    flex-basis: 100%;
   }
 
   .build-success-actions {

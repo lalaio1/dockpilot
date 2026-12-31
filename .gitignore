@@ -10,6 +10,9 @@ __pycache__/
 # Runtime data (credenciais, auditoria, uploads etc.)
 data/
 
+# Dependências Node.js (testes de frontend/E2E)
+node_modules/
+
 # Estado local do instalador/wrapper
 .auto-update
 .update-check

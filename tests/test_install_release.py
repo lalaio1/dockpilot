@@ -556,6 +556,10 @@ def test_ci_workflow():
     assert "pytest==9.2.0" in text and "httpx==0.29.0" in text
     assert "sh -n scripts/dockpilot" in text
     assert "3.11" in text
+    assert "npm ci" in text and "npm test" in text
+    assert "npm run test:e2e" in text
+    assert "npx playwright install --with-deps chromium" in text
+    assert "package-lock.json" in text
     if data is not None:
         triggers = data.get("on", data.get(True))
         assert isinstance(triggers, dict)
@@ -574,6 +578,28 @@ def test_ci_workflow():
         assert "pytest -q --disable-warnings" in runs
         assert "bash -n install.sh" in runs
         assert "bash -n scripts/dockpilot" in runs
+
+        assert "frontend" in jobs
+        frontend_steps = [step for step in jobs["frontend"]["steps"] if isinstance(step, dict)]
+        frontend_uses = "\n".join(str(step.get("uses", "")) for step in frontend_steps)
+        frontend_runs = "\n".join(str(step.get("run", "")) for step in frontend_steps)
+        assert "actions/setup-node@" in frontend_uses
+        assert "npm ci" in frontend_runs
+        assert "npm test" in frontend_runs
+
+        assert "e2e" in jobs
+        e2e_steps = [step for step in jobs["e2e"]["steps"] if isinstance(step, dict)]
+        e2e_uses = "\n".join(str(step.get("uses", "")) for step in e2e_steps)
+        e2e_runs = "\n".join(str(step.get("run", "")) for step in e2e_steps)
+        assert "actions/setup-python@" in e2e_uses
+        assert "actions/setup-node@" in e2e_uses
+        assert "--require-hashes" in e2e_runs
+        assert "npm ci" in e2e_runs
+        assert "npx playwright install --with-deps chromium" in e2e_runs
+        assert "npm run test:e2e" in e2e_runs
+        e2e_envs = [step.get("env", {}) for step in e2e_steps]
+        assert any("DOCKPILOT_E2E_PYTHON" in env for env in e2e_envs)
+        assert "DOCKPILOT_E2E_PYTHON" in text
     assert not re.search(r"gh[pousr]_[A-Za-z0-9]{20,}", text)
 
 

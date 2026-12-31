@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import config
+from . import build_contexts, config
 from .api import apps, containers, files, images, profiles, resources, streams, system, terminal_ws
 from .audit import MUTATING_METHODS, record_auth_event, record_request
 from .auth import (
@@ -156,6 +156,13 @@ class BodyLimitMiddleware:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     config.ensure_data_dir()
+    try:
+        await run_in_threadpool(build_contexts.cleanup_expired)
+    except Exception as exc:
+        logger.warning(
+            "Falha ao limpar contextos de build expirados (%s).",
+            type(exc).__name__,
+        )
     yield
 
 
@@ -322,7 +329,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         BodyLimitMiddleware,
         max_bytes=MAX_REQUEST_BODY,
-        skip_suffixes=("/files/upload",),
+        skip_suffixes=("/files/upload", "/images/contexts/upload"),
         route_limits={"/files/content": MAX_FILE_CONTENT_BODY},
     )
     if auth is not None:

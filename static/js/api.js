@@ -575,6 +575,111 @@ export const api = {
     build: (payload) => request("/api/images/build", { method: "POST", body: payload }),
     buildStream: (payload, options = {}) =>
       streamImageOperation("/api/images/build/stream", payload, options),
+    uploadBuildContext: (file, { filename = "", onProgress, signal } = {}) =>
+      new Promise((resolve, reject) => {
+        const abortUploadError = () => {
+          if (typeof DOMException === "function") {
+            return new DOMException("Envio cancelado.", "AbortError");
+          }
+          const error = new Error("Envio cancelado.");
+          error.name = "AbortError";
+          return error;
+        };
+        if (signal?.aborted) {
+          reject(abortUploadError());
+          return;
+        }
+        const xhr = new XMLHttpRequest();
+        let settled = false;
+        const cleanup = () => {
+          try { signal?.removeEventListener?.("abort", onAbortSignal); } catch { /* ignore */ }
+        };
+        const finishAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(abortUploadError());
+        };
+        const onAbortSignal = () => {
+          try { xhr.abort(); } catch { /* ignore */ }
+          finishAbort();
+        };
+        const uploadName = filename || file?.name || "";
+        xhr.open(
+          "POST",
+          `/api/images/contexts/upload${qs({ filename: uploadName })}`
+        );
+        xhr.setRequestHeader("Accept", "application/json");
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.responseType = "text";
+        xhr.upload.onprogress = (event) => {
+          const loaded = Math.max(0, Number(event?.loaded) || 0);
+          const total = Math.max(
+            0,
+            Number(event?.total) || (Number.isFinite(file?.size) ? Number(file.size) : 0)
+          );
+          const percent = total > 0
+            ? Math.min(100, Math.max(0, Math.round((loaded / total) * 100)))
+            : 0;
+          onProgress?.({ loaded, total, percent });
+        };
+        xhr.onload = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          let data = null;
+          const text = xhr.responseText || "";
+          if (text) {
+            try { data = JSON.parse(text); } catch { data = null; }
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(data);
+            return;
+          }
+          if (xhr.status === 401 && data?.auth_required && !redirectingToLogin) {
+            redirectingToLogin = true;
+            window.location.assign("/login");
+          }
+          let message = data?.detail;
+          if (!message) {
+            if (xhr.status === 404) message = "Recurso não encontrado.";
+            else if (xhr.status === 500) message = "Erro interno no servidor DockPilot.";
+            else message = `A requisição falhou (HTTP ${xhr.status}).`;
+          }
+          if (typeof message !== "string") message = JSON.stringify(message);
+          reject(new ApiError(message, {
+            status: xhr.status,
+            hint: data?.hint || "",
+            details: data?.docker_error || "",
+            data,
+          }));
+        };
+        xhr.onerror = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ApiError("Não foi possível conectar ao servidor do DockPilot.", {
+            status: 0,
+            hint: "Verifique se o aplicativo ainda está em execução e tente novamente.",
+          }));
+        };
+        xhr.onabort = () => {
+          finishAbort();
+        };
+        if (signal) signal.addEventListener("abort", onAbortSignal, { once: true });
+        try {
+          xhr.send(file);
+        } catch (error) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ApiError(error?.message || "Não foi possível enviar o contexto.", { status: 0 }));
+        }
+      }),
+    createGitContext: (payload) =>
+      request("/api/images/contexts/git", { method: "POST", body: payload }),
+    deleteContext: (contextId) =>
+      request(`/api/images/contexts/${enc(contextId)}`, { method: "DELETE" }),
   },
 
   apps: {

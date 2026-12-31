@@ -108,6 +108,13 @@ def describe_action(method: str, path: str) -> tuple[str, str]:
         target = _clean_text(parts[2], limit=MAX_TARGET_LENGTH, decode=True)
         return "app.view", target
     if len(parts) >= 2 and parts[1] == "images":
+        if len(parts) == 4 and parts[2] == "contexts":
+            if parts[3] == "upload" and verb == "POST":
+                return "image.context.upload", "images"
+            if parts[3] == "git" and verb == "POST":
+                return "image.context.git", "images"
+            if verb == "DELETE":
+                return "image.context.delete", "images"
         if len(parts) == 4 and parts[3] == "stream" and verb == "POST":
             action = _clean_text(parts[2], limit=64, decode=True).lower()
             return f"image.{action or 'action'}", "images"

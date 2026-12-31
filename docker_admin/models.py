@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -32,6 +33,8 @@ MAX_LABEL_ITEMS = 128
 MAX_LABEL_KEY = 256
 MAX_LABEL_VALUE = 4096
 MAX_EXTRA_ARGS = 64
+MAX_CONTEXT_ID = 256
+MAX_DOCKERFILE_CONTENT_BYTES = 256 * 1024
 
 
 def _has_control(text: str, *, allow_newline: bool = False, allow_tab: bool = False) -> bool:
@@ -60,6 +63,63 @@ def validate_platform(value: Any) -> str:
         raise ValueError(
             "Plataforma inválida. Use o formato os/arch ou os/arch/variant (ex.: linux/amd64, linux/arm/v7)."
         )
+    return text
+
+
+def validate_build_context_git_url(value: Any) -> str:
+    text = _clean_text(value)
+    if not text:
+        raise ValueError("Informe a URL do repositório Git.")
+    if (
+        len(text) > 2048
+        or _has_control(text)
+        or any(ch.isspace() for ch in text)
+        or "\\" in text
+    ):
+        raise ValueError("URL do repositório Git inválida.")
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port  # força validação de porta inválida
+    except ValueError as exc:
+        raise ValueError("URL do repositório Git inválida.") from exc
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("A URL do repositório deve usar http:// ou https://.")
+    if not parsed.hostname:
+        raise ValueError("URL do repositório Git inválida.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("A URL do repositório não pode conter credenciais.")
+    if parsed.query or parsed.fragment or text.endswith(("?", "#")):
+        raise ValueError("A URL do repositório não pode conter query string ou fragmento.")
+    if not parsed.path or parsed.path == "/":
+        raise ValueError("URL do repositório Git inválida.")
+    _ = port
+    return text
+
+
+def validate_build_context_git_ref(value: Any) -> str:
+    text = _clean_text(value)
+    if not text:
+        return ""
+    if len(text) > 256 or _has_control(text):
+        raise ValueError("Referência Git inválida.")
+    if (
+        any(ch.isspace() for ch in text)
+        or text.startswith("-")
+        or text.startswith("/")
+        or text.endswith("/")
+        or text.startswith(".")
+        or text.endswith(".")
+        or text in (".", "..", "@")
+        or ".." in text
+        or "@{" in text
+        or "//" in text
+        or text.endswith(".lock")
+        or any(ch in text for ch in "~^:?*[\\")
+    ):
+        raise ValueError("Referência Git inválida (não use '-', espaços, '..', '@{' ou caracteres especiais).")
+    for part in text.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            raise ValueError("Referência Git inválida.")
     return text
 
 
@@ -847,10 +907,27 @@ class ImageTagPayload(StrictModel):
         return validate_image_ref(str(v) if v is not None else "")
 
 
+class BuildContextGitPayload(StrictModel):
+    url: str
+    ref: str = ""
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _url(cls, v: Any) -> str:
+        return validate_build_context_git_url(v)
+
+    @field_validator("ref", mode="before")
+    @classmethod
+    def _ref(cls, v: Any) -> str:
+        return validate_build_context_git_ref(v)
+
+
 class ImageBuildPayload(StrictModel):
     tag: str
-    context: str
+    context: str = ""
+    context_id: str = ""
     dockerfile: str = ""
+    dockerfile_content: str | None = None
     build_args: dict[str, str] = Field(default_factory=dict)
     no_cache: bool = False
     platform: str = ""
@@ -875,6 +952,37 @@ class ImageBuildPayload(StrictModel):
         if len(text) > MAX_PATH or _has_control(text):
             raise ValueError("Caminho inválido.")
         return text
+
+    @field_validator("context_id", mode="before")
+    @classmethod
+    def _context_id(cls, v: Any) -> str:
+        text = _clean_text(v)
+        if len(text) > MAX_CONTEXT_ID or _has_control(text):
+            raise ValueError("Identificador de contexto inválido.")
+        return text
+
+    @field_validator("dockerfile_content", mode="before")
+    @classmethod
+    def _dockerfile_content(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("O conteúdo do Dockerfile deve ser um texto.")
+        try:
+            raw = v.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("O conteúdo do Dockerfile contém caracteres inválidos.") from exc
+        if len(raw) > MAX_DOCKERFILE_CONTENT_BYTES:
+            raise ValueError("O conteúdo do Dockerfile excede o limite de 256 KiB.")
+        for ch in v:
+            code = ord(ch)
+            if ch in ("\n", "\r", "\t"):
+                continue
+            if code < 32 or code == 127:
+                raise ValueError("O conteúdo do Dockerfile contém caracteres de controle inválidos.")
+        if not v.strip():
+            raise ValueError("O conteúdo do Dockerfile não pode ficar vazio.")
+        return v
 
     @field_validator("platform", mode="before")
     @classmethod
@@ -999,8 +1107,12 @@ class ImageBuildPayload(StrictModel):
 
     @model_validator(mode="after")
     def _context_required(self) -> "ImageBuildPayload":
-        if not self.context:
+        if self.context and self.context_id:
+            raise ValueError("Informe apenas o contexto no servidor ou o contexto gerenciado, não ambos.")
+        if not self.context and not self.context_id:
             raise ValueError("Informe o diretório de contexto do build.")
+        if self.dockerfile_content is not None and not self.context_id:
+            raise ValueError("O conteúdo do Dockerfile só pode ser usado com um contexto gerenciado.")
         return self
 
 

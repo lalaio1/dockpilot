@@ -25,6 +25,9 @@ DATA_DIR = Path(os.environ.get("DOCKPILOT_DATA_DIR", str(BASE_DIR / "data"))).ex
 PROFILES_FILE = DATA_DIR / "profiles.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 AUDIT_FILE = DATA_DIR / "audit.jsonl"
+BUILD_CONTEXTS_DIR = Path(
+    os.environ.get("DOCKPILOT_BUILD_CONTEXTS_DIR", str(DATA_DIR / "build-contexts"))
+).expanduser()
 
 DOCKER_BIN = os.environ.get("DOCKPILOT_DOCKER_BIN", "docker")
 

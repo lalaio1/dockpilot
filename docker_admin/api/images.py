@@ -6,10 +6,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
+from .. import build_contexts
 from ..docker_client import DockerError, _build_args, _ensure_ref, _pull_args
 from ..image_catalog import CATEGORY_IDS, catalog_payload
 from ..models import (
+    BuildContextGitPayload,
     ImageBuildPayload,
     ImagePullPayload,
     ImageRemovePayload,
@@ -142,12 +145,88 @@ def tag_image(payload: ImageTagPayload) -> dict[str, Any]:
     return {"ok": True, "message": f"Imagem marcada como '{payload.target}'.", "output": output}
 
 
+def _context_upload_size(request: Request) -> int:
+    raw_length = request.headers.get("content-length")
+    if raw_length is None or not raw_length.strip():
+        raise DockerError(
+            "Tamanho do contexto não informado.",
+            status_code=411,
+            hint="Envie o arquivo .tar.gz com o cabeçalho Content-Length.",
+        )
+    value = raw_length.strip()
+    if not value or not value.isascii() or not value.isdigit():
+        raise DockerError("Cabeçalho Content-Length inválido.", status_code=400)
+    normalized = value.lstrip("0") or "0"
+    limit_text = str(build_contexts.MAX_UPLOAD_BYTES)
+    if len(normalized) > len(limit_text) or (
+        len(normalized) == len(limit_text) and normalized > limit_text
+    ):
+        limit_mib = build_contexts.MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise DockerError(
+            f"Arquivo de contexto grande demais para upload (limite de {limit_mib} MiB).",
+            status_code=413,
+            hint="Envie um arquivo .tar.gz menor.",
+        )
+    return int(normalized)
+
+
+@router.post("/contexts/upload")
+async def upload_build_context(
+    request: Request,
+    filename: str = Query(default=""),
+) -> dict[str, Any]:
+    size = _context_upload_size(request)
+    session = await run_in_threadpool(build_contexts.start_upload)
+    try:
+        received = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            received += len(chunk)
+            if received > size:
+                raise DockerError(
+                    "O corpo enviado excede o tamanho declarado.",
+                    status_code=400,
+                )
+            await run_in_threadpool(build_contexts.write_upload_chunk, session, chunk)
+        if received != size:
+            raise DockerError(
+                "O upload do contexto ficou incompleto. Tente novamente.",
+                status_code=400,
+            )
+        return await run_in_threadpool(build_contexts.finish_upload, session, filename)
+    except BaseException:
+        await run_in_threadpool(build_contexts.abort_upload, session)
+        raise
+
+
+@router.post("/contexts/git")
+def create_git_build_context(payload: BuildContextGitPayload) -> dict[str, Any]:
+    return build_contexts.clone_git_context(payload.url, payload.ref)
+
+
+@router.delete("/contexts/{context_id}")
+def delete_build_context(context_id: str) -> dict[str, Any]:
+    return build_contexts.delete_context(context_id)
+
+
+def _prepare_build_target(payload: ImageBuildPayload) -> tuple[str, str]:
+    if payload.context_id:
+        return build_contexts.prepare_managed_build(
+            payload.context_id,
+            dockerfile=payload.dockerfile,
+            dockerfile_content=payload.dockerfile_content,
+        )
+    return payload.context, payload.dockerfile
+
+
 @router.post("/build")
 def build_image(payload: ImageBuildPayload) -> dict[str, Any]:
+    context, dockerfile = _prepare_build_target(payload)
     return docker.build_image(
         payload.tag,
-        payload.context,
-        dockerfile=payload.dockerfile,
+        context,
+        dockerfile=dockerfile,
         build_args=payload.build_args,
         no_cache=payload.no_cache,
         platform=payload.platform,
@@ -164,10 +243,11 @@ def build_image(payload: ImageBuildPayload) -> dict[str, Any]:
 
 @router.post("/build/stream")
 async def build_image_stream(request: Request, payload: ImageBuildPayload) -> StreamingResponse:
+    context, dockerfile = await run_in_threadpool(_prepare_build_target, payload)
     args = _build_args(
         payload.tag,
-        payload.context,
-        dockerfile=payload.dockerfile,
+        context,
+        dockerfile=dockerfile,
         build_args=payload.build_args,
         no_cache=payload.no_cache,
         platform=payload.platform,
