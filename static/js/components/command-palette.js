@@ -21,6 +21,7 @@ const PAGE_COMMANDS = [
   { id: "page:containers", icon: "box", label: "Containers", hint: "Gerenciar containers", keywords: "containers docker caixas", path: "/containers" },
   { id: "page:monitor", icon: "monitor", label: "Monitoramento", hint: "Gráficos de CPU, memória e rede", keywords: "monitor graficos cpu memoria rede desempenho", path: "/monitor" },
   { id: "page:images", icon: "layers", label: "Imagens", hint: "Imagens locais", keywords: "imagens docker pull build", path: "/images" },
+  { id: "page:apps", icon: "sparkles", label: "Aplicações", hint: "Catálogo de aplicativos prontos", keywords: "apps aplicacoes catalogo implantar pronto postgres nginx", path: "/apps" },
   { id: "page:volumes", icon: "hard-drive", label: "Volumes", hint: "Armazenamento persistente", keywords: "volumes dados disco", path: "/volumes" },
   { id: "page:networks", icon: "network", label: "Redes", hint: "Redes do Docker", keywords: "redes network", path: "/networks" },
   { id: "page:settings", icon: "settings", label: "Configurações", hint: "Preferências, aparência e backup", keywords: "configuracoes ajustes tema cor backup", path: "/settings" },

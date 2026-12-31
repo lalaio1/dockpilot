@@ -43,7 +43,7 @@ const STEPS = [
   {
     icon: "search",
     title: "1. Escolha ou baixe uma imagem",
-    text: "Abra Imagens para ver o que já está no computador. Se precisar de algo novo, use “Puxar imagem” e informe um nome como nginx:alpine.",
+    text: "Abra Imagens para ver o que já está no computador. Use “Puxar imagem” para baixar algo como nginx:alpine, “Construir imagem” para montar a sua a partir de um Dockerfile ou abra Aplicações para implantar um app pronto com portas, volumes e segredos configurados.",
     href: "#/images",
     cta: "Abrir imagens",
   },
@@ -188,6 +188,14 @@ export async function helpPage(ctx) {
           <div class="card-sub">Respostas curtas para as dúvidas mais comuns</div>
         </div>
       </div>
+      <details>
+        <summary>O que é o catálogo de Aplicações?</summary>
+        <p>É uma coleção de aplicativos prontos (bancos de dados, servidores web, monitoramento, mídia, segurança e mais) com versões, portas, volumes e variáveis já sugeridos. Ao implantar, o DockPilot mostra uma pré-visualização mascarada do comando Docker, gera segredos no próprio navegador e nunca salva valores sensíveis no histórico local. O container é criado pelo mesmo fluxo de Containers, então você pode editá-lo depois.</p>
+      </details>
+      <details>
+        <summary>Como usar as opções avançadas de “Construir imagem”?</summary>
+        <p>Além de tag, contexto, Dockerfile, build args e plataforma, o modal oferece modelos prontos (Node, Python, Go e multi-stage), labels, estágio alvo (<code>--target</code>), rede de build, hosts extras, cache de build (<code>--cache-from</code>/<code>--cache-to</code>), filtros de cache e as opções “não usar cache” e “sempre puxar a imagem base”. A pré-visualização mostra o comando <code>docker build</code> completo e o histórico local mascara argumentos e labels com nomes sensíveis.</p>
+      </details>
       <details>
         <summary>Qual é a diferença entre parar e remover um container?</summary>
         <p>Parar mantém o container e seus dados no lugar, apenas encerra o processo — você pode iniciá-lo de novo depois. Remover apaga o container definitivamente; dados em volumes nomeados continuam, mas alterações feitas fora de volumes são perdidas.</p>

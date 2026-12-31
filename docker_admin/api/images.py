@@ -151,6 +151,14 @@ def build_image(payload: ImageBuildPayload) -> dict[str, Any]:
         build_args=payload.build_args,
         no_cache=payload.no_cache,
         platform=payload.platform,
+        target=payload.target,
+        labels=payload.labels,
+        pull=payload.pull,
+        network=payload.network,
+        extra_hosts=payload.extra_hosts,
+        cache_from=payload.cache_from,
+        cache_to=payload.cache_to,
+        no_cache_filter=payload.no_cache_filter,
     )
 
 
@@ -163,6 +171,14 @@ async def build_image_stream(request: Request, payload: ImageBuildPayload) -> St
         build_args=payload.build_args,
         no_cache=payload.no_cache,
         platform=payload.platform,
+        target=payload.target,
+        labels=payload.labels,
+        pull=payload.pull,
+        network=payload.network,
+        extra_hosts=payload.extra_hosts,
+        cache_from=payload.cache_from,
+        cache_to=payload.cache_to,
+        no_cache_filter=payload.no_cache_filter,
     )
     safe_tag = args[2]
     release = _acquire_stream_slot()

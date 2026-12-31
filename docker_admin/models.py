@@ -835,6 +835,14 @@ class ImageBuildPayload(StrictModel):
     build_args: dict[str, str] = Field(default_factory=dict)
     no_cache: bool = False
     platform: str = ""
+    target: str = ""
+    labels: dict[str, str] = Field(default_factory=dict)
+    pull: bool = False
+    network: str = ""
+    extra_hosts: list[str] = Field(default_factory=list)
+    cache_from: list[str] = Field(default_factory=list)
+    cache_to: str = ""
+    no_cache_filter: str = ""
 
     @field_validator("tag", mode="before")
     @classmethod
@@ -873,6 +881,102 @@ class ImageBuildPayload(StrictModel):
                 raise ValueError(f"Valor inválido para o argumento de build {k}.")
             result[k] = val
         return result
+
+    @field_validator("target", "no_cache_filter", mode="before")
+    @classmethod
+    def _stage_name(cls, v: Any) -> str:
+        text = _clean_text(v)
+        if not text:
+            return ""
+        if (
+            len(text) > 256
+            or _has_control(text)
+            or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", text)
+        ):
+            raise ValueError("Nome de estágio inválido (use letras, números, '_', '.' ou '-').")
+        return text
+
+    @field_validator("network", mode="before")
+    @classmethod
+    def _network(cls, v: Any) -> str:
+        text = _clean_text(v)
+        if not text:
+            return ""
+        if len(text) > 128 or _has_control(text) or not NAME_RE.match(text):
+            raise ValueError(
+                "Rede de build inválida. Use default, host, none, bridge ou o nome de uma rede Docker."
+            )
+        return text
+
+    @field_validator("labels", mode="before")
+    @classmethod
+    def _build_labels(cls, v: Any) -> dict[str, str]:
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("Labels devem ser um objeto chave/valor.")
+        for key, value in v.items():
+            raw_key = str(key)
+            raw_value = "" if value is None else str(value)
+            if any(ch in raw_key for ch in "\x00\r\n") or any(
+                ch in raw_value for ch in "\x00\r\n"
+            ):
+                raise ValueError(f"Label de build inválida: {raw_key[:80]!r}")
+        return _validate_labels(v)
+
+    @field_validator("extra_hosts", mode="before")
+    @classmethod
+    def _build_extra_hosts(cls, v: Any) -> list[str]:
+        if isinstance(v, str):
+            v = v.splitlines()
+        result = clean_str_list(v, label="Hosts extras")
+        if len(result) > 64:
+            raise ValueError("Limite de hosts extras excedido.")
+        for entry in result:
+            if (
+                ":" not in entry
+                or entry.startswith("-")
+                or len(entry) > 512
+                or any(ch.isspace() for ch in entry)
+            ):
+                raise ValueError(
+                    f"Host extra inválido: {entry!r}. Use o formato host:ip (ex.: api.local:10.0.0.5)."
+                )
+        return result
+
+    @field_validator("cache_from", mode="before")
+    @classmethod
+    def _cache_from(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            v = [line.strip() for line in v.splitlines() if line.strip()]
+        if not isinstance(v, (list, tuple)):
+            raise ValueError("cache_from deve ser uma lista de imagens.")
+        if len(v) > 32:
+            raise ValueError("Limite de imagens de cache excedido.")
+        result: list[str] = []
+        for item in v:
+            ref = validate_image_ref(str(item) if item is not None else "")
+            if ref not in result:
+                result.append(ref)
+        return result
+
+    @field_validator("cache_to", mode="before")
+    @classmethod
+    def _cache_to(cls, v: Any) -> str:
+        text = _clean_text(v)
+        if not text:
+            return ""
+        if (
+            len(text) > 512
+            or _has_control(text)
+            or not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_./:=,@+-]{0,511}$", text)
+        ):
+            raise ValueError(
+                "Destino de cache inválido (ex.: type=inline ou type=local,dest=/tmp/cache)."
+            )
+        return text
 
     @model_validator(mode="after")
     def _context_required(self) -> "ImageBuildPayload":

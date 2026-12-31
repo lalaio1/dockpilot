@@ -577,6 +577,11 @@ export const api = {
       streamImageOperation("/api/images/build/stream", payload, options),
   },
 
+  apps: {
+    list: (category = "", q = "") => request(`/api/apps${qs({ category, q })}`),
+    get: (id) => request(`/api/apps/${enc(id)}`),
+  },
+
   profiles: {
     list: () => request("/api/profiles"),
     get: (name) => request(`/api/profiles/${enc(name)}`),

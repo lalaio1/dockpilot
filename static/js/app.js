@@ -10,6 +10,7 @@ import { formatBytes, safeInt } from "./utils.js";
 import { dashboardPage } from "./pages/dashboard.js";
 import { containersPage } from "./pages/containers.js";
 import { imagesPage } from "./pages/images.js";
+import { appsPage } from "./pages/apps.js";
 import { editorPage } from "./pages/editor.js";
 import { volumesPage } from "./pages/volumes.js";
 import { networksPage } from "./pages/networks.js";
@@ -46,6 +47,7 @@ const routes = [
   },
   { re: /^\/monitor\/?$/, nav: "monitor", crumb: "Monitoramento", title: "Monitoramento", page: monitorPage },
   { re: /^\/images\/?$/, nav: "images", crumb: "Imagens", title: "Imagens", page: imagesPage },
+  { re: /^\/apps\/?$/, nav: "apps", crumb: "Aplicações", title: "Aplicações", page: appsPage },
   { re: /^\/volumes\/?$/, nav: "volumes", crumb: "Volumes", title: "Volumes", page: volumesPage },
   { re: /^\/networks\/?$/, nav: "networks", crumb: "Redes", title: "Redes", page: networksPage },
   { re: /^\/settings\/?$/, nav: "settings", crumb: "Configurações", title: "Configurações", page: settingsPage },

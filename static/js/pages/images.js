@@ -18,7 +18,19 @@ import {
   copyWithToast,
   hasOpenOverlay,
 } from "../ui.js";
-import { formatBytes, parseDockerSize, truncateId, pluralize, safeInt, maskInspectData } from "../utils.js";
+import {
+  formatBytes,
+  parseDockerSize,
+  truncateId,
+  pluralize,
+  safeInt,
+  maskInspectData,
+  joinArgs,
+  isSecretName,
+  SECRET_MASK,
+  splitLines,
+  formatDate,
+} from "../utils.js";
 
 /* --------------------------------------------------------------------------
    Helpers da loja / classificação
@@ -36,6 +48,134 @@ const STORE_CATEGORY_FALLBACK = [
   { id: "linux", label: "Linux" },
   { id: "outros", label: "Outros" },
 ];
+
+/* --------------------------------------------------------------------------
+   Build: histórico local, templates e sanitização
+   -------------------------------------------------------------------------- */
+const BUILD_HISTORY_KEY = "dockpilot:build-history:v1";
+const BUILD_HISTORY_LIMIT = 8;
+const BUILD_STAGE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const BUILD_NETWORK_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const BUILD_CACHE_TO_RE = /^[A-Za-z0-9_][A-Za-z0-9_./:=,@+-]{0,511}$/;
+const BUILD_PLATFORM_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:\/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){1,2}$/;
+const BUILD_TEMPLATES = {
+  node: {
+    label: "Node",
+    dockerfile: "Dockerfile",
+    args: [["NODE_ENV", "production"]],
+  },
+  python: {
+    label: "Python",
+    dockerfile: "Dockerfile",
+    args: [["PYTHONUNBUFFERED", "1"], ["PIP_NO_CACHE_DIR", "1"]],
+  },
+  go: {
+    label: "Go",
+    dockerfile: "Dockerfile",
+    args: [["CGO_ENABLED", "0"], ["GOOS", "linux"]],
+  },
+  multistage: {
+    label: "Multi-stage",
+    dockerfile: "Dockerfile",
+    target: "runtime",
+    args: [["BUILDKIT_INLINE_CACHE", "1"]],
+  },
+};
+
+function buildLine(value, maxLen = 512) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").slice(0, maxLen);
+}
+
+function buildClean(value, maxLen = 512) {
+  return buildLine(value, maxLen).trim();
+}
+
+function sanitizeBuildKv(raw, maxValueLen = 32768) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [rawKey, rawValue] of Object.entries(raw).slice(0, 128)) {
+    const key = buildClean(rawKey, 256);
+    if (!key || key.includes("=")) continue;
+    const value = buildLine(rawValue, maxValueLen);
+    out[key] = isSecretName(key) && value !== "" ? SECRET_MASK : value;
+  }
+  return out;
+}
+
+function sanitizeBuildHistoryEntry(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const tag = buildClean(raw.tag, 512);
+  const context = buildClean(raw.context, 4096);
+  if (!tag || !context) return null;
+  const extraHosts = Array.isArray(raw.extra_hosts)
+    ? raw.extra_hosts.slice(0, 64).map((item) => buildClean(item, 512)).filter(Boolean)
+    : [];
+  const cacheFrom = Array.isArray(raw.cache_from)
+    ? raw.cache_from.slice(0, 32).map((item) => buildClean(item, 512)).filter(Boolean)
+    : [];
+  return {
+    tag,
+    context,
+    dockerfile: buildClean(raw.dockerfile, 4096),
+    platform: buildClean(raw.platform, 128),
+    no_cache: Boolean(raw.no_cache),
+    pull: Boolean(raw.pull),
+    target: buildClean(raw.target, 256),
+    network: buildClean(raw.network, 128),
+    extra_hosts: extraHosts,
+    cache_from: cacheFrom,
+    cache_to: buildClean(raw.cache_to, 512),
+    no_cache_filter: buildClean(raw.no_cache_filter, 256),
+    build_args: sanitizeBuildKv(raw.build_args, 32768),
+    labels: sanitizeBuildKv(raw.labels, 4096),
+    createdAt: buildClean(raw.createdAt, 64),
+  };
+}
+
+function loadBuildHistory() {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return [];
+    const parsed = JSON.parse(window.localStorage.getItem(BUILD_HISTORY_KEY) || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .slice(0, BUILD_HISTORY_LIMIT)
+      .map(sanitizeBuildHistoryEntry)
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function saveBuildHistory(list) {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.setItem(BUILD_HISTORY_KEY, JSON.stringify(list.slice(0, BUILD_HISTORY_LIMIT)));
+  } catch { /* localStorage indisponível ou cheio */ }
+}
+
+function recordBuildHistory(entry) {
+  const clean = sanitizeBuildHistoryEntry(entry);
+  if (!clean) return [];
+  const list = loadBuildHistory().filter((item) => !(item.tag === clean.tag && item.context === clean.context));
+  list.unshift(clean);
+  const next = list.slice(0, BUILD_HISTORY_LIMIT);
+  saveBuildHistory(next);
+  return next;
+}
+
+function buildPreviewValue(key, value) {
+  const text = String(value ?? "");
+  if (text && isSecretName(key)) return SECRET_MASK;
+  return text;
+}
+
+function buildKvRowHtml(key = "", value = "", maxValueLen = 4096) {
+  return `<div class="build-kv-row" data-build-kv-row>
+    <input class="input mono" data-build-kv-field="key" placeholder="NOME" value="${esc(key)}" maxlength="256" autocomplete="off" spellcheck="false" aria-label="Nome">
+    <input class="input mono" data-build-kv-field="value" placeholder="valor" value="${esc(value)}" maxlength="${esc(String(maxValueLen))}" autocomplete="off" spellcheck="false" aria-label="Valor">
+    <button type="button" class="btn-icon btn-icon-sm danger" data-build-action="remove-kv" title="Remover linha" aria-label="Remover linha">${icon("trash", 14)}</button>
+  </div>`;
+}
 
 /** Carrega o CSS próprio da tela de imagens/loja (same-origin, compatível com a CSP). */
 function ensureImageStoreStyles() {
@@ -441,16 +581,42 @@ export async function imagesPage(ctx) {
           <strong class="image-stream-label"></strong>
           <span class="image-stream-status">Iniciando…</span>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm image-stream-cancel">Cancelar</button>
+        <div class="image-stream-meta">
+          <span class="image-stream-count">0 linhas</span>
+          <span class="image-stream-timer">0s</span>
+          <button type="button" class="btn btn-secondary btn-sm image-stream-cancel">Cancelar</button>
+        </div>
       </div>
       <pre class="image-stream-log" aria-live="polite"></pre>
     `;
     host.appendChild(panel);
     const labelEl = panel.querySelector(".image-stream-label");
     const statusEl = panel.querySelector(".image-stream-status");
+    const countEl = panel.querySelector(".image-stream-count");
+    const timerEl = panel.querySelector(".image-stream-timer");
     const logEl = panel.querySelector(".image-stream-log");
     const cancelBtn = panel.querySelector(".image-stream-cancel");
     if (labelEl) labelEl.textContent = label;
+    let lineCount = 0;
+    let finished = false;
+    const startedAt = Date.now();
+    const formatElapsed = (seconds) => {
+      const total = Math.max(0, Math.floor(seconds));
+      if (total < 60) return `${total}s`;
+      return `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`;
+    };
+    const updateTimer = () => {
+      if (timerEl) timerEl.textContent = formatElapsed((Date.now() - startedAt) / 1000);
+    };
+    const timerId = setInterval(updateTimer, 1000);
+    updateTimer();
+    const stopTimer = () => {
+      if (timerId) clearInterval(timerId);
+      updateTimer();
+    };
+    const updateCount = () => {
+      if (countEl) countEl.textContent = `${lineCount} ${lineCount === 1 ? "linha" : "linhas"}`;
+    };
     cancelBtn?.addEventListener("click", () => {
       if (cancelBtn.disabled) return;
       cancelBtn.disabled = true;
@@ -466,27 +632,38 @@ export async function imagesPage(ctx) {
       append(line) {
         const text = String(line ?? "").replace(/\r/g, "");
         if (!text || !logEl) return;
+        lineCount += 1;
+        updateCount();
         const current = logEl.textContent || "";
         const next = current ? `${current}\n${text}` : text;
         logEl.textContent = next.length > 120000 ? next.slice(next.length - 120000) : next;
         logEl.scrollTop = logEl.scrollHeight;
       },
       finish() {
+        if (finished) return;
+        finished = true;
+        stopTimer();
         const spinner = panel.querySelector(".image-stream-spinner");
         if (spinner) spinner.remove();
         cancelBtn?.remove();
       },
       remove() {
+        finished = true;
+        stopTimer();
         panel.remove();
       },
     };
   }
 
   function streamProgressHandler(progressUi, { statusText = "Em execução…", onProgress = null } = {}) {
+    let progressEvents = 0;
     return (event) => {
       const line = event?.line ?? event?.text ?? "";
       const text = String(line || "");
-      if (text.trim()) progressUi?.setStatus(statusText);
+      if (text.trim()) {
+        progressEvents += 1;
+        progressUi?.setStatus(`${statusText} · ${progressEvents} ${progressEvents === 1 ? "evento" : "eventos"}`);
+      }
       progressUi?.append(text);
       onProgress?.(event);
     };
@@ -1455,43 +1632,152 @@ export async function imagesPage(ctx) {
   }
 
   function openBuildModal() {
+    let rows = {
+      args: [{ key: "", value: "" }],
+      labels: [{ key: "", value: "" }],
+    };
+    let history = loadBuildHistory();
+
     const modal = openModal({
       title: "Construir imagem",
       subtitle: "docker build",
       iconName: "wrench",
-      size: "modal-lg",
+      size: "modal-xl",
+      className: "build-modal",
       body: `
-        <div class="modal-stack">
+        <div class="modal-stack build-modal-stack">
           <div class="js-build-alert"></div>
-          <div class="form-grid">
-            <div class="field">
-              <label for="build-tag">Tag da imagem <span class="req">*</span></label>
-              <input id="build-tag" class="input mono" placeholder="ex.: minha-app:latest" autocomplete="off" spellcheck="false">
+          <div class="build-layout">
+            <div class="build-form">
+              <section class="build-section">
+                <div class="build-section-head">
+                  <h3>${icon("sliders", 15)} Básico</h3>
+                  <span class="hint">Tag, contexto e Dockerfile</span>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="build-tag">Tag da imagem <span class="req">*</span></label>
+                    <input id="build-tag" class="input mono" placeholder="ex.: minha-app:latest" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="field">
+                    <label for="build-platform">Plataforma <span class="optional">opcional</span></label>
+                    <input id="build-platform" class="input mono" placeholder="ex.: linux/amd64" autocomplete="off" spellcheck="false">
+                  </div>
+                  <div class="field full">
+                    <label for="build-context">Diretório de contexto <span class="req">*</span></label>
+                    <input id="build-context" class="input mono" placeholder="ex.: /home/usuario/projeto ou ./meu-projeto" autocomplete="off" spellcheck="false">
+                    <div class="hint">Caminho no servidor onde o DockPilot está rodando. Caminhos relativos partem da pasta do DockPilot.</div>
+                  </div>
+                  <div class="field full">
+                    <label for="build-dockerfile">Dockerfile <span class="optional">opcional</span></label>
+                    <input id="build-dockerfile" class="input mono" placeholder="Dockerfile (padrão na raiz do contexto)" autocomplete="off" spellcheck="false">
+                    <div class="hint">Relativo ao contexto ou absoluto.</div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="build-section">
+                <div class="build-section-head">
+                  <h3>${icon("sparkles", 15)} Modelos prontos</h3>
+                  <span class="hint">Preenchem argumentos e opções comuns</span>
+                </div>
+                <div class="build-templates" role="group" aria-label="Modelos de build">
+                  <button type="button" class="btn btn-secondary btn-sm build-template-btn" data-build-template="node" aria-pressed="false">Node</button>
+                  <button type="button" class="btn btn-secondary btn-sm build-template-btn" data-build-template="python" aria-pressed="false">Python</button>
+                  <button type="button" class="btn btn-secondary btn-sm build-template-btn" data-build-template="go" aria-pressed="false">Go</button>
+                  <button type="button" class="btn btn-secondary btn-sm build-template-btn" data-build-template="multistage" aria-pressed="false">Multi-stage</button>
+                </div>
+              </section>
+
+              <section class="build-section">
+                <div class="build-section-head">
+                  <h3>${icon("braces", 15)} Argumentos de build</h3>
+                  <button type="button" class="btn btn-ghost btn-sm" data-build-action="add-arg">${icon("plus", 13)} Adicionar</button>
+                </div>
+                <div id="build-args" class="build-kv-list" data-build-kv="args"></div>
+                <div class="hint">Cada linha vira <code>--build-arg NOME=VALOR</code>. Valores com nomes sensíveis são mascarados na prévia e no histórico.</div>
+              </section>
+
+              <section class="build-section">
+                <div class="build-section-head">
+                  <h3>${icon("tag", 15)} Labels</h3>
+                  <button type="button" class="btn btn-ghost btn-sm" data-build-action="add-label">${icon("plus", 13)} Adicionar</button>
+                </div>
+                <div id="build-labels" class="build-kv-list" data-build-kv="labels"></div>
+                <div class="hint">Cada linha vira <code>--label CHAVE=VALOR</code>.</div>
+              </section>
+
+              <section class="build-section">
+                <div class="build-section-head">
+                  <h3>${icon("settings", 15)} Opções</h3>
+                </div>
+                <div class="build-switches">
+                  <label class="switch">
+                    <input type="checkbox" id="build-no-cache">
+                    <span class="switch-track"></span>
+                    <span class="switch-text"><strong>Não usar cache</strong><span>Equivale a <code>--no-cache</code>: todas as camadas são reconstruídas.</span></span>
+                  </label>
+                  <label class="switch">
+                    <input type="checkbox" id="build-pull">
+                    <span class="switch-track"></span>
+                    <span class="switch-text"><strong>Sempre puxar a imagem base</strong><span>Equivale a <code>--pull</code>.</span></span>
+                  </label>
+                </div>
+                <details class="build-advanced">
+                  <summary>${icon("chevron-down", 14)} Opções avançadas</summary>
+                  <div class="build-advanced-grid">
+                    <div class="field">
+                      <label for="build-target">Estágio alvo <span class="optional">--target</span></label>
+                      <input id="build-target" class="input mono" placeholder="ex.: runtime" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="build-network">Rede do build <span class="optional">--network</span></label>
+                      <input id="build-network" class="input mono" placeholder="ex.: host, none ou nome da rede" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="build-no-cache-filter">Filtrar cache por estágio <span class="optional">--no-cache-filter</span></label>
+                      <input id="build-no-cache-filter" class="input mono" placeholder="ex.: builder" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div class="field">
+                      <label for="build-cache-to">Destino de cache <span class="optional">--cache-to</span></label>
+                      <input id="build-cache-to" class="input mono" placeholder="ex.: type=inline" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div class="field full">
+                      <label for="build-extra-hosts">Hosts extras <span class="optional">host:ip por linha</span></label>
+                      <textarea id="build-extra-hosts" class="textarea mono" rows="2" placeholder="api.local:10.0.0.5" spellcheck="false" autocomplete="off"></textarea>
+                    </div>
+                    <div class="field full">
+                      <label for="build-cache-from">Imagens de cache <span class="optional">--cache-from, uma por linha</span></label>
+                      <textarea id="build-cache-from" class="textarea mono" rows="2" placeholder="minha-app:cache" spellcheck="false" autocomplete="off"></textarea>
+                    </div>
+                  </div>
+                </details>
+              </section>
+
+              <section class="build-section">
+                <div class="build-section-head">
+                  <h3>${icon("history", 15)} Histórico local</h3>
+                  <button type="button" class="btn btn-ghost btn-sm" data-build-action="clear-history">Limpar</button>
+                </div>
+                <div class="build-history js-build-history"></div>
+              </section>
             </div>
-            <div class="field">
-              <label for="build-platform">Plataforma <span class="optional">opcional</span></label>
-              <input id="build-platform" class="input mono" placeholder="ex.: linux/amd64" autocomplete="off" spellcheck="false">
-            </div>
-            <div class="field full">
-              <label for="build-context">Diretório de contexto <span class="req">*</span></label>
-              <input id="build-context" class="input mono" placeholder="ex.: /home/usuario/projeto ou ./meu-projeto" autocomplete="off" spellcheck="false">
-              <div class="hint">Caminho no servidor onde o DockPilot está rodando. Caminhos relativos partem da pasta do DockPilot.</div>
-            </div>
-            <div class="field full">
-              <label for="build-dockerfile">Dockerfile <span class="optional">opcional</span></label>
-              <input id="build-dockerfile" class="input mono" placeholder="Dockerfile (padrão na raiz do contexto)" autocomplete="off" spellcheck="false">
-              <div class="hint">Relativo ao contexto ou absoluto.</div>
-            </div>
-            <div class="field full">
-              <label for="build-args">Argumentos de build <span class="optional">KEY=VALOR por linha</span></label>
-              <textarea id="build-args" class="textarea mono" rows="3" placeholder="NODE_ENV=production&#10;VERSION=1.2.3" spellcheck="false" autocomplete="off"></textarea>
-            </div>
+
+            <aside class="build-preview" aria-label="Pré-visualização do comando">
+              <div class="build-preview-card">
+                <div class="preview-head">
+                  <div>
+                    <span class="eyebrow">Pré-visualização</span>
+                    <strong class="build-preview-title">Comando docker build</strong>
+                  </div>
+                  <button type="button" class="btn-icon btn-icon-sm" data-build-action="copy-preview" title="Copiar comando" aria-label="Copiar comando">${icon("copy", 14)}</button>
+                </div>
+                <pre class="code-preview build-preview-code" id="build-preview" aria-live="polite"></pre>
+                <div class="preview-note">${icon("info", 13)} Valores de argumentos e labels sensíveis são mascarados.</div>
+              </div>
+            </aside>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="build-no-cache">
-            <span class="switch-track"></span>
-            <span class="switch-text"><strong>Não usar cache</strong><span>Equivale a <code>--no-cache</code>: todas as camadas são reconstruídas.</span></span>
-          </label>
+          <div class="js-build-success"></div>
           <div class="js-build-progress"></div>
         </div>`,
       footer: `<button type="button" class="btn btn-ghost" data-modal-close>Cancelar</button>
@@ -1499,41 +1785,425 @@ export async function imagesPage(ctx) {
     });
     const $m = (sel) => modal.body.querySelector(sel);
     const alertBox = $m(".js-build-alert");
+    const tagInput = $m("#build-tag");
+    const contextInput = $m("#build-context");
+    const dockerfileInput = $m("#build-dockerfile");
+    const platformInput = $m("#build-platform");
+    const noCacheInput = $m("#build-no-cache");
+    const pullInput = $m("#build-pull");
+    const targetInput = $m("#build-target");
+    const networkInput = $m("#build-network");
+    const noCacheFilterInput = $m("#build-no-cache-filter");
+    const cacheToInput = $m("#build-cache-to");
+    const extraHostsInput = $m("#build-extra-hosts");
+    const cacheFromInput = $m("#build-cache-from");
+    const advancedDetails = $m(".build-advanced");
+    const argsHost = $m("#build-args");
+    const labelsHost = $m("#build-labels");
+    const previewEl = $m("#build-preview");
+    const historyHost = $m(".js-build-history");
+    const successHost = $m(".js-build-success");
+    const progressHost = $m(".js-build-progress");
     const submit = modal.foot.querySelector("#build-submit");
-    setTimeout(() => $m("#build-tag").focus(), 100);
+    const closeBtn = modal.foot.querySelector("[data-modal-close]");
+    let running = false;
+
+    function renderKv(kind) {
+      const host = kind === "args" ? argsHost : labelsHost;
+      if (!host) return;
+      const maxValueLen = kind === "args" ? 32768 : 4096;
+      host.innerHTML = rows[kind]
+        .map((row) => buildKvRowHtml(row.key, row.value, maxValueLen))
+        .join("");
+    }
+
+    function kvField(kind, index, field) {
+      const host = kind === "args" ? argsHost : labelsHost;
+      const row = host?.children[index];
+      return row?.querySelector(`[data-build-kv-field="${field}"]`) || null;
+    }
+
+    function currentBuildForm() {
+      return {
+        tag: tagInput.value.trim(),
+        context: contextInput.value.trim(),
+        dockerfile: dockerfileInput.value.trim(),
+        platform: platformInput.value.trim(),
+        noCache: noCacheInput.checked,
+        pull: pullInput.checked,
+        target: targetInput.value.trim(),
+        network: networkInput.value.trim(),
+        noCacheFilter: noCacheFilterInput.value.trim(),
+        cacheTo: cacheToInput.value.trim(),
+        extraHosts: splitLines(extraHostsInput.value),
+        cacheFrom: splitLines(cacheFromInput.value),
+      };
+    }
+
+    function buildPreviewTokens(form) {
+      const tokens = ["docker", "build", "-t", form.tag || "<tag>", "--progress", "plain"];
+      if (form.dockerfile) tokens.push("-f", form.dockerfile);
+      if (form.noCache) tokens.push("--no-cache");
+      if (form.platform) tokens.push("--platform", form.platform);
+      for (const row of rows.args) {
+        const key = row.key.trim();
+        if (!key) continue;
+        tokens.push("--build-arg", `${key}=${buildPreviewValue(key, row.value)}`);
+      }
+      if (form.target) tokens.push("--target", form.target);
+      for (const row of rows.labels) {
+        const key = row.key.trim();
+        if (!key) continue;
+        tokens.push("--label", `${key}=${buildPreviewValue(key, row.value)}`);
+      }
+      if (form.pull) tokens.push("--pull");
+      if (form.network) tokens.push("--network", form.network);
+      for (const host of form.extraHosts) tokens.push("--add-host", host);
+      for (const ref of form.cacheFrom) tokens.push("--cache-from", ref);
+      if (form.cacheTo) tokens.push("--cache-to", form.cacheTo);
+      if (form.noCacheFilter) tokens.push("--no-cache-filter", form.noCacheFilter);
+      tokens.push(form.context || "<contexto>");
+      return tokens;
+    }
+
+    function updatePreview() {
+      if (!previewEl) return;
+      previewEl.textContent = joinArgs(buildPreviewTokens(currentBuildForm()));
+    }
+
+    function historyBadgeHtml(entry) {
+      const badges = [];
+      if (entry.no_cache) badges.push(`<span class="badge badge-amber">--no-cache</span>`);
+      if (entry.pull) badges.push(`<span class="badge badge-blue">--pull</span>`);
+      if (entry.target) badges.push(`<span class="badge badge-purple">--target ${esc(entry.target)}</span>`);
+      if (entry.network) badges.push(`<span class="badge badge-slate">--network ${esc(entry.network)}</span>`);
+      if (entry.extra_hosts.length) badges.push(`<span class="badge badge-slate">${entry.extra_hosts.length} host(s)</span>`);
+      if (entry.cache_from.length) badges.push(`<span class="badge badge-slate">${entry.cache_from.length} cache</span>`);
+      if (entry.cache_to) badges.push(`<span class="badge badge-slate">--cache-to</span>`);
+      if (entry.no_cache_filter) badges.push(`<span class="badge badge-slate">--no-cache-filter</span>`);
+      return badges.join("");
+    }
+
+    function renderHistory() {
+      history = loadBuildHistory();
+      const clearBtn = $m('[data-build-action="clear-history"]');
+      if (clearBtn) clearBtn.disabled = !history.length;
+      if (!historyHost) return;
+      if (!history.length) {
+        historyHost.innerHTML = `<div class="build-history-empty">Nenhum build recente neste navegador.</div>`;
+        return;
+      }
+      historyHost.innerHTML = history.map((entry, idx) => {
+        const date = entry.createdAt ? formatDate(entry.createdAt) : "";
+        const badges = historyBadgeHtml(entry);
+        return `<button type="button" class="build-history-item" data-build-history="${idx}" title="Reutilizar configuração">
+          <span class="build-history-main">
+            <strong>${esc(entry.tag)}</strong>
+            <span class="build-history-context">${esc(entry.context)}</span>
+          </span>
+          <span class="build-history-meta">
+            ${badges}
+            ${date ? `<span class="build-history-date">${esc(date)}</span>` : ""}
+          </span>
+        </button>`;
+      }).join("");
+    }
+
+    function loadHistoryEntry(idx) {
+      const entry = history[idx];
+      if (!entry) return;
+      tagInput.value = entry.tag;
+      contextInput.value = entry.context;
+      dockerfileInput.value = entry.dockerfile;
+      platformInput.value = entry.platform;
+      noCacheInput.checked = Boolean(entry.no_cache);
+      pullInput.checked = Boolean(entry.pull);
+      targetInput.value = entry.target;
+      networkInput.value = entry.network;
+      noCacheFilterInput.value = entry.no_cache_filter;
+      cacheToInput.value = entry.cache_to;
+      extraHostsInput.value = entry.extra_hosts.join("\n");
+      cacheFromInput.value = entry.cache_from.join("\n");
+      if (entry.target && advancedDetails) advancedDetails.open = true;
+      let maskedCount = 0;
+      const toRows = (source) => {
+        const result = [];
+        for (const [key, value] of Object.entries(source || {})) {
+          if (value === SECRET_MASK) {
+            maskedCount += 1;
+            result.push({ key, value: "" });
+          } else {
+            result.push({ key, value });
+          }
+        }
+        return result.length ? result : [{ key: "", value: "" }];
+      };
+      rows.args = toRows(entry.build_args);
+      rows.labels = toRows(entry.labels);
+      renderKv("args");
+      renderKv("labels");
+      updatePreview();
+      if (maskedCount > 0) {
+        showInlineAlert(
+          alertBox,
+          "Valores sensíveis não são restaurados do histórico. Informe-os novamente antes de construir.",
+          "warning"
+        );
+      } else {
+        showInlineAlert(alertBox, "");
+      }
+      tagInput.focus();
+    }
+
+    function applyTemplate(name) {
+      const template = BUILD_TEMPLATES[name];
+      if (!template) return;
+      if (template.dockerfile && !dockerfileInput.value.trim()) {
+        dockerfileInput.value = template.dockerfile;
+      }
+      if (template.target) {
+        targetInput.value = template.target;
+        if (advancedDetails) advancedDetails.open = true;
+      }
+      for (const [key, value] of template.args || []) {
+        let row = rows.args.find((entry) => entry.key.trim() === key);
+        if (!row) row = rows.args.find((entry) => !entry.key.trim() && entry.value === "");
+        if (!row) {
+          row = { key: "", value: "" };
+          rows.args.push(row);
+        }
+        row.key = key;
+        row.value = value;
+      }
+      renderKv("args");
+      updatePreview();
+      modal.body.querySelectorAll("[data-build-template]").forEach((btn) => {
+        btn.setAttribute("aria-pressed", String(btn.dataset.buildTemplate === name));
+      });
+      showInlineAlert(alertBox, `Modelo ${template.label} aplicado aos argumentos de build.`, "info");
+    }
+
+    function validateBuildForm() {
+      const form = currentBuildForm();
+      if (!form.tag) {
+        return { error: "Informe a tag da imagem (ex.: minha-app:latest).", focus: tagInput };
+      }
+      if (
+        form.tag.length > 512
+        || form.tag.startsWith("-")
+        || /\s/.test(form.tag)
+        || /[\x00-\x1f\x7f]/.test(form.tag)
+      ) {
+        return { error: "Referência de imagem inválida (sem espaços).", focus: tagInput };
+      }
+      if (!form.context) {
+        return { error: "Informe o diretório de contexto do build.", focus: contextInput };
+      }
+      if (form.context.length > 4096 || /[\x00-\x1f\x7f]/.test(form.context)) {
+        return { error: "Caminho de contexto inválido.", focus: contextInput };
+      }
+      if (form.dockerfile.length > 4096 || /[\x00-\x1f\x7f]/.test(form.dockerfile)) {
+        return { error: "Caminho do Dockerfile inválido.", focus: dockerfileInput };
+      }
+      if (
+        form.platform
+        && (form.platform.length > 128 || !BUILD_PLATFORM_RE.test(form.platform))
+      ) {
+        return {
+          error: "Plataforma inválida. Use o formato os/arch ou os/arch/variant (ex.: linux/amd64, linux/arm/v7).",
+          focus: platformInput,
+        };
+      }
+      if (form.target && !BUILD_STAGE_RE.test(form.target)) {
+        return {
+          error: "Nome de estágio inválido para --target (use letras, números, '_', '.' ou '-').",
+          focus: targetInput,
+        };
+      }
+      if (form.network && !BUILD_NETWORK_RE.test(form.network)) {
+        return {
+          error: "Rede de build inválida. Use default, host, none, bridge ou o nome de uma rede Docker.",
+          focus: networkInput,
+        };
+      }
+      if (form.noCacheFilter && !BUILD_STAGE_RE.test(form.noCacheFilter)) {
+        return {
+          error: "Nome de estágio inválido para --no-cache-filter (use letras, números, '_', '.' ou '-').",
+          focus: noCacheFilterInput,
+        };
+      }
+      if (form.cacheTo && (form.cacheTo.length > 512 || !BUILD_CACHE_TO_RE.test(form.cacheTo))) {
+        return {
+          error: "Destino de cache inválido (ex.: type=inline ou type=local,dest=/tmp/cache).",
+          focus: cacheToInput,
+        };
+      }
+      if (form.extraHosts.length > 64) {
+        return { error: "Limite de 64 hosts extras excedido.", focus: extraHostsInput };
+      }
+      for (const host of form.extraHosts) {
+        if (
+          host.length > 512
+          || host.startsWith("-")
+          || !host.includes(":")
+          || /\s/.test(host)
+          || /[\x00-\x1f\x7f]/.test(host)
+        ) {
+          return {
+            error: `Host extra inválido: "${host.slice(0, 80)}". Use o formato host:ip (ex.: api.local:10.0.0.5).`,
+            focus: extraHostsInput,
+          };
+        }
+      }
+      if (form.cacheFrom.length > 32) {
+        return { error: "Limite de 32 imagens de cache excedido.", focus: cacheFromInput };
+      }
+      const cacheSeen = new Set();
+      const cacheFrom = [];
+      for (const ref of form.cacheFrom) {
+        if (
+          ref.length > 512
+          || ref.startsWith("-")
+          || /\s/.test(ref)
+          || /[\x00-\x1f\x7f]/.test(ref)
+        ) {
+          return {
+            error: `Imagem de cache inválida: "${ref.slice(0, 80)}".`,
+            focus: cacheFromInput,
+          };
+        }
+        if (!cacheSeen.has(ref)) {
+          cacheSeen.add(ref);
+          cacheFrom.push(ref);
+        }
+      }
+
+      const buildArgs = {};
+      let argCount = 0;
+      for (let i = 0; i < rows.args.length; i += 1) {
+        const row = rows.args[i];
+        const key = row.key.trim();
+        const value = row.value;
+        if (!key && value === "") continue;
+        if (!key) {
+          return {
+            error: `Informe o nome do argumento de build na linha ${i + 1}.`,
+            focus: kvField("args", i, "key"),
+          };
+        }
+        if (key.length > 256 || key.includes("=") || /[\x00-\x1f\x7f]/.test(key)) {
+          return {
+            error: `Argumento de build inválido: "${key.slice(0, 80)}".`,
+            focus: kvField("args", i, "key"),
+          };
+        }
+        if (Object.prototype.hasOwnProperty.call(buildArgs, key)) {
+          return {
+            error: `Argumento de build duplicado: ${key}.`,
+            focus: kvField("args", i, "key"),
+          };
+        }
+        if (value.length > 32768 || /[\x00\r\n]/.test(value)) {
+          return {
+            error: `Valor inválido para o argumento de build ${key}.`,
+            focus: kvField("args", i, "value"),
+          };
+        }
+        argCount += 1;
+        if (argCount > 128) {
+          return { error: "Limite de 128 argumentos de build excedido.", focus: argsHost };
+        }
+        buildArgs[key] = value;
+      }
+
+      const labels = {};
+      let labelCount = 0;
+      for (let i = 0; i < rows.labels.length; i += 1) {
+        const row = rows.labels[i];
+        const key = row.key.trim();
+        const value = row.value;
+        if (!key && value === "") continue;
+        if (!key) {
+          return {
+            error: `Informe o nome da label na linha ${i + 1}.`,
+            focus: kvField("labels", i, "key"),
+          };
+        }
+        if (key.length > 256 || key.includes("=") || /[\x00-\x1f\x7f]/.test(key)) {
+          return {
+            error: `Label inválida: "${key.slice(0, 80)}".`,
+            focus: kvField("labels", i, "key"),
+          };
+        }
+        if (Object.prototype.hasOwnProperty.call(labels, key)) {
+          return {
+            error: `Label duplicada: ${key}.`,
+            focus: kvField("labels", i, "key"),
+          };
+        }
+        if (value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) {
+          return {
+            error: `Valor inválido para a label ${key}.`,
+            focus: kvField("labels", i, "value"),
+          };
+        }
+        labelCount += 1;
+        if (labelCount > 128) {
+          return { error: "Limite de 128 labels excedido.", focus: labelsHost };
+        }
+        labels[key] = value;
+      }
+
+      return {
+        form: { ...form, cacheFrom },
+        buildArgs,
+        labels,
+      };
+    }
+
+    function buildPayload(validated) {
+      const form = validated.form;
+      const payload = {
+        tag: form.tag,
+        context: form.context,
+        dockerfile: form.dockerfile,
+        build_args: validated.buildArgs,
+        no_cache: form.noCache,
+        platform: form.platform,
+      };
+      if (form.target) payload.target = form.target;
+      if (Object.keys(validated.labels).length) payload.labels = validated.labels;
+      if (form.pull) payload.pull = true;
+      if (form.network) payload.network = form.network;
+      if (form.extraHosts.length) payload.extra_hosts = form.extraHosts;
+      if (form.cacheFrom.length) payload.cache_from = form.cacheFrom;
+      if (form.cacheTo) payload.cache_to = form.cacheTo;
+      if (form.noCacheFilter) payload.no_cache_filter = form.noCacheFilter;
+      return payload;
+    }
 
     async function run() {
-      const tag = $m("#build-tag").value.trim();
-      const context = $m("#build-context").value.trim();
-      if (!tag) { showInlineAlert(alertBox, "Informe a tag da imagem (ex.: minha-app:latest).", "error"); $m("#build-tag").focus(); return; }
-      if (!context) { showInlineAlert(alertBox, "Informe o diretório de contexto do build.", "error"); $m("#build-context").focus(); return; }
-      const buildArgs = {};
-      for (const line of $m("#build-args").value.split(/\r?\n/)) {
-        const text = line.trim();
-        if (!text) continue;
-        const idx = text.indexOf("=");
-        if (idx <= 0) {
-          showInlineAlert(alertBox, `Argumento de build inválido: '${text}'. Use KEY=VALOR, um por linha.`, "error");
-          return;
-        }
-        buildArgs[text.slice(0, idx).trim()] = text.slice(idx + 1);
-      }
+      if (running) return;
       showInlineAlert(alertBox, "");
+      if (successHost) successHost.innerHTML = "";
+      if (closeBtn) closeBtn.textContent = "Cancelar";
+      const validation = validateBuildForm();
+      if (validation.error) {
+        showInlineAlert(alertBox, validation.error, "error");
+        validation.focus?.focus?.();
+        return;
+      }
+      const payload = buildPayload(validation);
+      const tag = payload.tag;
+      running = true;
       modal.setDismissible(false);
       setButtonLoading(submit, true, "Construindo…");
       const controller = new AbortController();
-      const progressUi = createImageStreamPanel(modal.body.querySelector(".js-build-progress"), {
+      const progressUi = createImageStreamPanel(progressHost, {
         label: `Construindo ${tag}…`,
         onCancel: () => controller.abort(),
       });
-      const payload = {
-        tag,
-        context,
-        dockerfile: $m("#build-dockerfile").value.trim(),
-        build_args: buildArgs,
-        no_cache: $m("#build-no-cache").checked,
-        platform: $m("#build-platform").value.trim(),
-      };
+      progressUi?.panel?.scrollIntoView?.({ block: "nearest" });
       let sawProgress = false;
       let succeeded = false;
       let cancelled = false;
@@ -1575,6 +2245,8 @@ export async function imagesPage(ctx) {
       } catch (error) {
         if (error?.name === "AbortError") cancelled = true;
         else failure = error;
+      } finally {
+        running = false;
       }
       if (cancelled) {
         modal.setDismissible(true);
@@ -1592,15 +2264,130 @@ export async function imagesPage(ctx) {
         showInlineAlert(alertBox, failure?.message || "Falha ao construir a imagem.", "error", failure?.hint || "");
         return;
       }
+      modal.setDismissible(true);
+      setButtonLoading(submit, false);
+      if (closeBtn) closeBtn.textContent = "Fechar";
       progressUi?.finish();
-      progressUi?.remove();
-      modal.close();
-      toast(res?.message || `Imagem '${tag}' construída.`, "success");
+      progressUi?.setStatus("Concluído");
+      recordBuildHistory({ ...payload, createdAt: new Date().toISOString() });
+      renderHistory();
+      const message = res?.message || `Imagem '${tag}' construída.`;
+      if (successHost) {
+        successHost.innerHTML = `
+          <div class="build-success" role="status">
+            <div class="build-success-icon">${icon("check-circle", 20)}</div>
+            <div class="build-success-main">
+              <strong>Imagem construída com sucesso</strong>
+              <p class="build-success-ref">${esc(tag)}</p>
+              <p class="build-success-hint">Você já pode criar um container com esta imagem ou continuar ajustando o build.</p>
+            </div>
+            <div class="build-success-actions">
+              <button type="button" class="btn btn-primary btn-sm" data-build-action="create-container">${icon("plus", 14)} Criar container</button>
+            </div>
+          </div>`;
+        successHost.querySelector('[data-build-action="create-container"]')?.addEventListener("click", () => {
+          modal.close();
+          ctx.navigate(`/containers/new?image=${encodeURIComponent(tag)}`);
+        });
+      }
+      toast(message, "success");
       await afterMutation();
     }
+
+    renderKv("args");
+    renderKv("labels");
+    renderHistory();
+    updatePreview();
+    setTimeout(() => tagInput.focus(), 100);
+
+    modal.body.addEventListener("input", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.matches("[data-build-kv-field]")) {
+        const rowEl = target.closest("[data-build-kv-row]");
+        const host = target.closest("[data-build-kv]");
+        if (rowEl && host) {
+          const kind = host.dataset.buildKv === "labels" ? "labels" : "args";
+          const index = Array.prototype.indexOf.call(host.children, rowEl);
+          const row = rows[kind][index];
+          if (row) {
+            const field = target.dataset.buildKvField;
+            if (field === "key" || field === "value") row[field] = target.value;
+          }
+        }
+      }
+      updatePreview();
+    });
+
+    modal.body.addEventListener("change", (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.matches("#build-no-cache, #build-pull")) updatePreview();
+    });
+
+    modal.body.addEventListener("click", (event) => {
+      const target = event.target instanceof Element
+        ? event.target.closest("[data-build-action], [data-build-template], [data-build-history]")
+        : null;
+      if (!target) return;
+      if (target.hasAttribute("data-build-template")) {
+        applyTemplate(target.dataset.buildTemplate);
+        return;
+      }
+      if (target.hasAttribute("data-build-history")) {
+        loadHistoryEntry(Number(target.dataset.buildHistory));
+        return;
+      }
+      const action = target.dataset.buildAction;
+      if (action === "add-arg" || action === "add-label") {
+        const kind = action === "add-arg" ? "args" : "labels";
+        rows[kind].push({ key: "", value: "" });
+        renderKv(kind);
+        kvField(kind, rows[kind].length - 1, "key")?.focus();
+        updatePreview();
+        return;
+      }
+      if (action === "remove-kv") {
+        const rowEl = target.closest("[data-build-kv-row]");
+        const host = target.closest("[data-build-kv]");
+        if (rowEl && host) {
+          const kind = host.dataset.buildKv === "labels" ? "labels" : "args";
+          const index = Array.prototype.indexOf.call(host.children, rowEl);
+          if (index >= 0) {
+            rows[kind].splice(index, 1);
+            if (!rows[kind].length) rows[kind].push({ key: "", value: "" });
+            renderKv(kind);
+            updatePreview();
+          }
+        }
+        return;
+      }
+      if (action === "clear-history") {
+        saveBuildHistory([]);
+        renderHistory();
+        return;
+      }
+      if (action === "copy-preview") {
+        copyWithToast(previewEl?.textContent || "", "Comando copiado.");
+      }
+    });
+
+    modal.body.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (
+        target.matches(
+          "#build-tag, #build-context, #build-dockerfile, #build-platform, #build-target, #build-network, #build-no-cache-filter, #build-cache-to"
+        )
+      ) {
+        event.preventDefault();
+        if (!event.repeat) run();
+      }
+    });
+
     submit.addEventListener("click", run);
   }
-
   function openPruneModal() {
     const modal = openModal({
       title: "Limpar imagens não utilizadas",

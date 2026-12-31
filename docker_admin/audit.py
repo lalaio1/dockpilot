@@ -102,6 +102,11 @@ def describe_action(method: str, path: str) -> tuple[str, str]:
         if len(parts) == 3 and parts[2] == "audit" and verb == "DELETE":
             return "audit.clear", "audit"
         return f"system.{verb.lower()}", "system"
+    if len(parts) >= 2 and parts[1] == "apps":
+        if len(parts) == 2:
+            return "app.list", "apps"
+        target = _clean_text(parts[2], limit=MAX_TARGET_LENGTH, decode=True)
+        return "app.view", target
     if len(parts) >= 2 and parts[1] == "images":
         if len(parts) == 4 and parts[3] == "stream" and verb == "POST":
             action = _clean_text(parts[2], limit=64, decode=True).lower()

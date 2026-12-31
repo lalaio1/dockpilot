@@ -84,6 +84,14 @@ def _build_args(
     build_args: dict[str, str] | None = None,
     no_cache: bool = False,
     platform: str = "",
+    target: str = "",
+    labels: dict[str, str] | None = None,
+    pull: bool = False,
+    network: str = "",
+    extra_hosts: list[str] | None = None,
+    cache_from: list[str] | None = None,
+    cache_to: str = "",
+    no_cache_filter: str = "",
 ) -> list[str]:
     """Valida e monta os argumentos de ``docker build``.
 
@@ -149,6 +157,93 @@ def _build_args(
         if "\x00" in k or "\x00" in v or "\n" in k or "\r" in k or "\n" in v or "\r" in v:
             raise DockerError("Argumento de build inválido.", status_code=400)
         args += ["--build-arg", f"{k}={v}"]
+
+    # Opções adicionais (somente emitidas quando informadas, preservando o
+    # comando legado byte a byte quando não são usadas).
+    safe_target = str(target or "").strip()
+    if safe_target:
+        if len(safe_target) > 256 or any(
+            ord(ch) < 32 for ch in safe_target
+        ) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", safe_target):
+            raise DockerError("Nome de estágio inválido para --target.", status_code=400)
+        args += ["--target", safe_target]
+
+    for key, value in (labels or {}).items():
+        k = str(key).strip()
+        v = str(value if value is not None else "")
+        if (
+            not k
+            or len(k) > 256
+            or "=" in k
+            or len(v) > 4096
+            or any(ch in k for ch in "\x00\r\n")
+            or any(ch in v for ch in "\x00\r\n")
+        ):
+            raise DockerError("Label de build inválida.", status_code=400)
+        args += ["--label", f"{k}={v}"]
+
+    if pull:
+        args.append("--pull")
+
+    safe_network = str(network or "").strip()
+    if safe_network:
+        if len(safe_network) > 128 or any(ord(ch) < 32 for ch in safe_network) or not re.match(
+            r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$", safe_network
+        ):
+            raise DockerError("Rede de build inválida.", status_code=400)
+        args += ["--network", safe_network]
+
+    safe_hosts: list[str] = []
+    raw_hosts = extra_hosts
+    if isinstance(raw_hosts, str):
+        raw_hosts = [line.strip() for line in raw_hosts.splitlines() if line.strip()]
+    for entry in raw_hosts or []:
+        host_value = str(entry if entry is not None else "").strip()
+        if (
+            len(host_value) > 512
+            or host_value.startswith("-")
+            or ":" not in host_value
+            or any(ch.isspace() or ord(ch) < 32 for ch in host_value)
+        ):
+            raise DockerError(
+                "Host extra inválido para o build (use host:ip).", status_code=400
+            )
+        if host_value not in safe_hosts:
+            safe_hosts.append(host_value)
+    if len(safe_hosts) > 64:
+        raise DockerError("Limite de hosts extras excedido.", status_code=400)
+    for host_value in safe_hosts:
+        args += ["--add-host", host_value]
+
+    raw_cache_from = cache_from
+    if isinstance(raw_cache_from, str):
+        raw_cache_from = [line.strip() for line in raw_cache_from.splitlines() if line.strip()]
+    cache_refs: list[str] = []
+    for entry in raw_cache_from or []:
+        ref = _ensure_ref(str(entry if entry is not None else ""), "Imagem de cache")
+        if ref not in cache_refs:
+            cache_refs.append(ref)
+    if len(cache_refs) > 32:
+        raise DockerError("Limite de imagens de cache excedido.", status_code=400)
+    for ref in cache_refs:
+        args += ["--cache-from", ref]
+
+    safe_cache_to = str(cache_to or "").strip()
+    if safe_cache_to:
+        if len(safe_cache_to) > 512 or not re.match(
+            r"^[A-Za-z0-9_][A-Za-z0-9_./:=,@+-]{0,511}$", safe_cache_to
+        ):
+            raise DockerError("Destino de cache inválido para --cache-to.", status_code=400)
+        args += ["--cache-to", safe_cache_to]
+
+    safe_no_cache_filter = str(no_cache_filter or "").strip()
+    if safe_no_cache_filter:
+        if len(safe_no_cache_filter) > 256 or any(
+            ord(ch) < 32 for ch in safe_no_cache_filter
+        ) or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", safe_no_cache_filter):
+            raise DockerError("Nome de estágio inválido para --no-cache-filter.", status_code=400)
+        args += ["--no-cache-filter", safe_no_cache_filter]
+
     args.append(str(context_path))
     return args
 
@@ -911,6 +1006,14 @@ class DockerClient:
         build_args: dict[str, str] | None = None,
         no_cache: bool = False,
         platform: str = "",
+        target: str = "",
+        labels: dict[str, str] | None = None,
+        pull: bool = False,
+        network: str = "",
+        extra_hosts: list[str] | None = None,
+        cache_from: list[str] | None = None,
+        cache_to: str = "",
+        no_cache_filter: str = "",
     ) -> dict[str, Any]:
         args = _build_args(
             tag,
@@ -919,6 +1022,14 @@ class DockerClient:
             build_args=build_args,
             no_cache=no_cache,
             platform=platform,
+            target=target,
+            labels=labels,
+            pull=pull,
+            network=network,
+            extra_hosts=extra_hosts,
+            cache_from=cache_from,
+            cache_to=cache_to,
+            no_cache_filter=no_cache_filter,
         )
         safe_tag = args[2]
         with self._heavy.slot():

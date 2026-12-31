@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from . import config
-from .api import containers, files, images, profiles, resources, streams, system, terminal_ws
+from .api import apps, containers, files, images, profiles, resources, streams, system, terminal_ws
 from .audit import MUTATING_METHODS, record_auth_event, record_request
 from .auth import (
     COOKIE_NAME,
@@ -466,6 +466,7 @@ def create_app() -> FastAPI:
     app.include_router(terminal_ws.router)
     app.include_router(streams.router)
     app.include_router(images.router)
+    app.include_router(apps.router)
     app.include_router(resources.router)
 
     @app.get("/", include_in_schema=False)
