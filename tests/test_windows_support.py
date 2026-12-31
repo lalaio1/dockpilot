@@ -3957,3 +3957,49 @@ def test_windows_frontend_quoting_and_host_terminal_scripts_are_consistent():
     assert "PowerShell" in host
     assert "return `docker unpause ${quoteArg(name)} && ${execCommand}`;" in host
     assert "return `docker start ${quoteArg(name)} && ${execCommand}`;" in host
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t\n"])
+def test_run_main_blank_venv_env_uses_default(monkeypatch, tmp_path, value):
+    def run_handler(args, kwargs):
+        return SimpleNamespace(returncode=0)
+
+    module, project, _, _, fake_sub = _prepare_run(
+        monkeypatch,
+        tmp_path,
+        env={"DOCKPILOT_VENV": value},
+        run_handler=run_handler,
+    )
+    venv_python = project / ".venv" / "Scripts" / "python.exe"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("", encoding="utf-8")
+    assert module.main([]) == 0
+    assert fake_sub.popen_calls[0][0][0] == str(venv_python)
+
+
+def test_create_venv_removes_broken_symlink_and_clears_existing_dir(
+    monkeypatch, tmp_path
+):
+    module, project, _, _, fake_sub = _prepare_run(
+        monkeypatch, tmp_path, name="posix"
+    )
+    broken = project / ".venv-broken"
+    os.symlink(project / "venv-inexistente", broken)
+    result = module._create_venv("python3", broken)
+    assert result.returncode == 0
+    assert not broken.is_symlink() and not broken.exists()
+    assert fake_sub.run_calls[0][0] == ["python3", "-m", "venv", str(broken)]
+
+    existing = project / ".venv-existing"
+    existing.mkdir()
+    result = module._create_venv("python3", existing)
+    assert result.returncode == 0
+    assert fake_sub.run_calls[1][0] == [
+        "python3", "-m", "venv", "--clear", str(existing)
+    ]
+
+    file_path = project / ".venv-file"
+    file_path.write_text("não é diretório", encoding="utf-8")
+    result = module._create_venv("python3", file_path)
+    assert result.returncode == 0
+    assert fake_sub.run_calls[2][0] == ["python3", "-m", "venv", str(file_path)]

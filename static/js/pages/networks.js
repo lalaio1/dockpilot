@@ -17,6 +17,7 @@ import {
   showInlineAlert,
   hasOpenOverlay,
 } from "../ui.js";
+import { shouldConfirmDestructive } from "../state.js";
 import { formatDate, pluralize } from "../utils.js";
 import { openInspectModal } from "../components/inspect-modal.js";
 
@@ -234,15 +235,17 @@ export async function networksPage(ctx) {
   }
 
   async function pruneNetworks(button) {
-    const ok = await confirmDialog({
-      title: "Limpar redes sem uso",
-      subtitle: "docker network prune",
-      iconName: "eraser",
-      tone: "danger",
-      confirmText: "Remover redes sem uso",
-      messageHtml: "Remove todas as redes criadas por você que <strong>não possuem containers conectados</strong>.<br><br>As redes padrão do Docker (<code>bridge</code>, <code>host</code>, <code>none</code>) são preservadas. Containers que usam essas redes continuam intactos.",
-    });
-    if (!ok) return;
+    if (shouldConfirmDestructive()) {
+      const ok = await confirmDialog({
+        title: "Limpar redes sem uso",
+        subtitle: "docker network prune",
+        iconName: "eraser",
+        tone: "danger",
+        confirmText: "Remover redes sem uso",
+        messageHtml: "Remove todas as redes criadas por você que <strong>não possuem containers conectados</strong>.<br><br>As redes padrão do Docker (<code>bridge</code>, <code>host</code>, <code>none</code>) são preservadas. Containers que usam essas redes continuam intactos.",
+      });
+      if (!ok) return;
+    }
     setButtonLoading(button, true);
     try {
       const res = await api.networks.prune();
@@ -316,8 +319,10 @@ export async function networksPage(ctx) {
     const alertBox = $m(".js-net-alert");
     const submit = modal.foot.querySelector("#net-submit");
     setTimeout(() => $m("#net-name").focus(), 100);
+    let running = false;
 
     async function run() {
+      if (running) return;
       const name = $m("#net-name").value.trim();
       if (!name) {
         showInlineAlert(alertBox, "Informe o nome da rede.", "error");
@@ -336,6 +341,7 @@ export async function networksPage(ctx) {
         labels[text.slice(0, idx).trim()] = text.slice(idx + 1);
       }
       showInlineAlert(alertBox, "");
+      running = true;
       modal.setDismissible(false);
       setButtonLoading(submit, true, "Criando…");
       try {
@@ -355,23 +361,32 @@ export async function networksPage(ctx) {
         modal.setDismissible(true);
         setButtonLoading(submit, false);
         showInlineAlert(alertBox, error?.message || "Falha ao criar a rede.", "error", error?.hint || "");
+      } finally {
+        running = false;
       }
     }
     submit.addEventListener("click", run);
-    $m("#net-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); run(); } });
+    $m("#net-name").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) run();
+      }
+    });
   }
 
   async function confirmRemove(net) {
-    const ok = await confirmDialog({
-      title: "Remover rede",
-      subtitle: net.name,
-      iconName: "trash",
-      iconTone: "danger",
-      tone: "danger",
-      confirmText: "Remover rede",
-      messageHtml: `Remover a rede <strong>${esc(net.name)}</strong>?<br><br>Somente redes sem containers conectados podem ser removidas. Containers conectados a ela perderão esse vínculo.`,
-    });
-    if (!ok) return;
+    if (shouldConfirmDestructive()) {
+      const ok = await confirmDialog({
+        title: "Remover rede",
+        subtitle: net.name,
+        iconName: "trash",
+        iconTone: "danger",
+        tone: "danger",
+        confirmText: "Remover rede",
+        messageHtml: `Remover a rede <strong>${esc(net.name)}</strong>?<br><br>Somente redes sem containers conectados podem ser removidas. Containers conectados a ela perderão esse vínculo.`,
+      });
+      if (!ok) return;
+    }
     try {
       const res = await api.networks.remove(net.name);
       toast(res.message || "Rede removida.", "success");

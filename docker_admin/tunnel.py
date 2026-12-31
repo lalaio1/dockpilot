@@ -426,21 +426,29 @@ class TunnelProcess:
             return
         try:
             for raw in proc.stdout:
+                if self._stopped.is_set():
+                    return
                 line = _ANSI_RE.sub("", raw).strip()
                 if line:
                     self._tail.append(line)
                 url = parse_tunnel_url(line)
                 if url and self.url is None:
+                    if self._stopped.is_set():
+                        return
                     self.url = url
                     if self.on_url is not None:
                         try:
                             self.on_url(url)
                         except Exception:
                             pass
+                    if self._stopped.is_set():
+                        return
                     if self.on_ready is not None or self.on_ready_timeout is not None:
                         self._start_readiness(url)
         except (OSError, ValueError):
             pass
+        if self._stopped.is_set():
+            return
         code = proc.poll()
         if self.url is None and not self._error_reported:
             self._error_reported = True
@@ -452,7 +460,7 @@ class TunnelProcess:
                     pass
 
     def _start_readiness(self, url: str) -> None:
-        if self._ready_thread is not None:
+        if self._stopped.is_set() or self._ready_thread is not None:
             return
         thread = threading.Thread(
             target=self._wait_ready,
@@ -466,9 +474,8 @@ class TunnelProcess:
         except Exception:
             self._ready_thread = None
 
-    @staticmethod
-    def _notify_ready_callback(callback, url: str, elapsed: float) -> None:
-        if callback is None:
+    def _notify_ready_callback(self, callback, url: str, elapsed: float) -> None:
+        if callback is None or self._stopped.is_set():
             return
         try:
             callback(url, elapsed)

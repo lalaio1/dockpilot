@@ -506,15 +506,52 @@ def test_cleanup_preview_and_cleanup_endpoint(fake_env):
         assert ("prune", "networks") in fake_env.calls
 
 
-def test_cleanup_propagates_docker_error(fake_env, monkeypatch):
+def test_cleanup_continues_after_docker_error_and_reports_partial(fake_env, monkeypatch):
     def boom():
-        raise DockerError("Falha simulada.", status_code=429)
+        raise DockerError("Falha simulada.", status_code=429, hint="Tente novamente.")
 
     monkeypatch.setattr(fake_env, "prune_volumes", boom)
     with TestClient(create_app()) as client:
-        resp = client.post("/api/system/cleanup", json={"targets": ["volumes"]})
-        assert resp.status_code == 429
-        assert resp.json()["detail"] == "Falha simulada."
+        resp = client.post(
+            "/api/system/cleanup", json={"targets": ["volumes", "networks"]}
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is False
+        assert "parcialmente" in body["message"]
+        assert [r["target"] for r in body["results"]] == ["volumes", "networks"]
+        volume, network = body["results"]
+        assert volume["ok"] is False
+        assert volume["error"] == "Falha simulada."
+        assert volume["hint"] == "Tente novamente."
+        assert volume["output"] is None
+        assert network["ok"] is True
+        assert ("prune", "networks") in fake_env.calls
+
+        monkeypatch.setattr(
+            fake_env,
+            "prune_volumes",
+            lambda: (_ for _ in ()).throw(DockerError("Docker indisponível.", status_code=503)),
+        )
+        failed = client.post("/api/system/cleanup", json={"targets": ["volumes"]})
+        assert failed.status_code == 200
+        failed_body = failed.json()
+        assert failed_body["ok"] is False
+        assert "Não foi possível" in failed_body["message"]
+        assert failed_body["results"][0]["ok"] is False
+        assert failed_body["results"][0]["error"] == "Docker indisponível."
+
+
+def test_cleanup_frontend_handles_partial_failure():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parent.parent / "static/js/components/cleanup-modal.js").read_text(
+        encoding="utf-8"
+    )
+    assert "response.ok === false" in source
+    assert "item.ok === false" in source
+    assert 'showInlineAlert(' in source
+    assert 'onDone?.(response)' in source
 
 
 def test_backup_export_and_restore_endpoints(fake_env, tmp_path, monkeypatch):
@@ -559,6 +596,53 @@ def test_backup_export_and_restore_endpoints(fake_env, tmp_path, monkeypatch):
         assert profiles_store.all() == before
 
         assert client.post("/api/system/restore", json={"profiles": {"ruim!": {}}}).status_code == 422
+
+
+def test_apply_config_persists_terminal_only_after_recreate(fake_env, monkeypatch):
+    store = containers_api.profiles
+    spec = ContainerSpec(name="web", image="nginx").model_dump(mode="json")
+    store.save_created("web", spec, TerminalConfig(shell="/bin/bash"), spec)
+    original_profile = store.get("web")
+
+    def fail_recreate(*args, **kwargs):
+        raise DockerError("Falha ao recriar.", status_code=500)
+
+    monkeypatch.setattr(fake_env, "recreate_container", fail_recreate, raising=False)
+    with TestClient(create_app()) as client:
+        failed = client.put(
+            "/api/containers/web/config",
+            json={
+                "spec": {"image": "nginx"},
+                "terminal": {"shell": "/bin/sh", "init_commands": ["echo ola"]},
+                "apply": True,
+            },
+        )
+        assert failed.status_code == 500
+        after_failure = store.get("web")
+        assert after_failure["terminal"] == original_profile["terminal"]
+        assert after_failure["spec"] == original_profile["spec"]
+
+        recreated = []
+
+        def fake_recreate(name, spec, was_running=False):
+            recreated.append((name, spec.image, was_running))
+            return "new-id"
+
+        monkeypatch.setattr(fake_env, "recreate_container", fake_recreate)
+        applied = client.put(
+            "/api/containers/web/config",
+            json={
+                "spec": {"image": "nginx"},
+                "terminal": {"shell": "/bin/sh", "init_commands": ["echo ola"]},
+                "apply": True,
+            },
+        )
+        assert applied.status_code == 200, applied.text
+        assert recreated == [("web", "nginx", True)]
+        saved = store.get("web")
+        assert saved["terminal"]["shell"] == "/bin/sh"
+        assert saved["terminal"]["init_commands"] == ["echo ola"]
+        assert saved["applied_spec"]["image"] == "nginx"
 
 
 def test_saved_profiles_as_templates_and_clone_fallback(fake_env, monkeypatch):

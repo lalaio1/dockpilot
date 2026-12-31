@@ -1352,8 +1352,10 @@ export async function imagesPage(ctx) {
     const alertBox = modal.body.querySelector(".js-pull-alert");
     const submit = modal.foot.querySelector("#pull-submit");
     setTimeout(() => input.focus(), 100);
+    let running = false;
 
     async function run() {
+      if (running) return;
       const reference = input.value.trim();
       if (!reference) {
         showInlineAlert(alertBox, "Informe a referência da imagem.", "error");
@@ -1366,6 +1368,7 @@ export async function imagesPage(ctx) {
         return;
       }
       showInlineAlert(alertBox, "");
+      running = true;
       pullingRefs.add(key);
       modal.setDismissible(false);
       setButtonLoading(submit, true, "Baixando…");
@@ -1418,6 +1421,7 @@ export async function imagesPage(ctx) {
         else failure = error;
       } finally {
         pullingRefs.delete(key);
+        running = false;
       }
       if (cancelled) {
         modal.setDismissible(true);
@@ -1442,7 +1446,12 @@ export async function imagesPage(ctx) {
       await afterMutation();
     }
     submit.addEventListener("click", run);
-    input.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); run(); } });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) run();
+      }
+    });
   }
 
   function openBuildModal() {
@@ -1686,8 +1695,10 @@ export async function imagesPage(ctx) {
     const alertBox = $m(".js-run-alert");
     const submit = modal.foot.querySelector("#img-run-submit");
     let lastOutput = "";
+    let running = false;
 
     async function run() {
+      if (running) return;
       const command = commandEl.value.trim();
       if (!command) {
         showInlineAlert(alertBox, "Digite um comando para executar.", "error");
@@ -1696,6 +1707,7 @@ export async function imagesPage(ctx) {
       }
       const timeout = Math.min(300, Math.max(1, Number(timeoutEl.value) || 60));
       showInlineAlert(alertBox, "");
+      running = true;
       setButtonLoading(submit, true, "Executando…");
       consoleEl.hidden = false;
       outputEl.textContent = "Executando comando…";
@@ -1717,12 +1729,16 @@ export async function imagesPage(ctx) {
         consoleEl.hidden = true;
         showInlineAlert(alertBox, error?.message || "Falha ao executar o comando.", "error", error?.hint || "");
       } finally {
+        running = false;
         setButtonLoading(submit, false);
       }
     }
     submit.addEventListener("click", run);
     commandEl.addEventListener("keydown", (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); run(); }
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) run();
+      }
     });
     $m("#img-run-copy").addEventListener("click", () => { if (lastOutput) copyWithToast(lastOutput, "Saída copiada."); });
     setTimeout(() => commandEl.focus(), 120);
@@ -1775,7 +1791,8 @@ export async function imagesPage(ctx) {
         if (jsonEl) jsonEl.textContent = next ? pretty : masked;
       });
       copyBtn.disabled = false;
-      copyBtn.addEventListener("click", () => copyWithToast(pretty, "JSON copiado."));
+      copyBtn.title = "Copia o JSON exibido (valores mascarados salvo se revelados)";
+      copyBtn.addEventListener("click", () => copyWithToast(jsonEl?.textContent || masked, "JSON copiado."));
     } catch (error) {
       modal.body.innerHTML = `<div class="alert alert-error">${icon("x-circle", 17)}<div class="alert-body"><strong>Erro ao inspecionar a imagem</strong><div class="mt-8">${esc(error?.message || "Falha desconhecida.")}</div>${error?.hint ? `<div class="hint mt-8">${esc(error.hint)}</div>` : ""}</div></div>`;
     }
@@ -1807,14 +1824,17 @@ export async function imagesPage(ctx) {
     const alertBox = modal.body.querySelector(".js-tag-alert");
     const submit = modal.foot.querySelector("#tag-submit");
     setTimeout(() => input.focus(), 100);
+    let running = false;
 
     async function run() {
+      if (running) return;
       const target = input.value.trim();
       if (!target) {
         showInlineAlert(alertBox, "Informe a nova referência (ex.: minha-app:v1).", "error");
         input.focus();
         return;
       }
+      running = true;
       modal.setDismissible(false);
       setButtonLoading(submit, true, "Marcando…");
       try {
@@ -1826,10 +1846,17 @@ export async function imagesPage(ctx) {
         modal.setDismissible(true);
         setButtonLoading(submit, false);
         showInlineAlert(alertBox, error?.message || "Falha ao criar a tag.", "error", error?.hint || "");
+      } finally {
+        running = false;
       }
     }
     submit.addEventListener("click", run);
-    input.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); run(); } });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) run();
+      }
+    });
   }
 
   function openDeleteModal(image) {

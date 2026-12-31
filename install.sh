@@ -188,8 +188,9 @@ fi
 if [ -z "${HOME:-}" ]; then
   HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
 fi
-[ -n "${HOME:-}" ] || die "HOME não está definido; defina HOME ou use --dir"
-export HOME
+if [ -n "${HOME:-}" ]; then
+  export HOME
+fi
 
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 SCRIPT_DIR=""
@@ -209,12 +210,24 @@ elif [ -f "$PWD/app.py" ] \
 fi
 
 if [ -n "$INSTALL_DIR_ARG" ]; then
+  case "$INSTALL_DIR_ARG" in
+    "~"|"~/"*)
+      [ -n "${HOME:-}" ] || die "HOME não está definido para expandir ~; informe um caminho absoluto em --dir."
+      ;;
+  esac
   INSTALL_DIR="$(make_absolute "$INSTALL_DIR_ARG")"
 elif [ -n "$LOCAL_REPO" ]; then
   INSTALL_DIR="$LOCAL_REPO"
+elif [ -n "${DOCKPILOT_HOME:-}" ]; then
+  case "$DOCKPILOT_HOME" in
+    "~"|"~/"*)
+      [ -n "${HOME:-}" ] || die "HOME não está definido para expandir DOCKPILOT_HOME."
+      ;;
+  esac
+  INSTALL_DIR="$(make_absolute "$DOCKPILOT_HOME")"
 else
-  BASE_HOME="${DOCKPILOT_HOME:-$HOME/$DEFAULT_INSTALL_SUBDIR}"
-  INSTALL_DIR="$(make_absolute "$BASE_HOME")"
+  [ -n "${HOME:-}" ] || die "HOME não está definido; defina HOME ou use --dir com um caminho absoluto."
+  INSTALL_DIR="$(make_absolute "$HOME/$DEFAULT_INSTALL_SUBDIR")"
 fi
 
 NEED_CLONE=0
@@ -448,10 +461,25 @@ venv_has_deps() {
 }
 
 if [ ! -x "$VENV_PYTHON" ]; then
-  info "Criando ambiente virtual em $VENV_DIR..."
-  if ! "$PY_BIN" -m venv "$VENV_DIR"; then
-    print_python_help
-    die "falha ao criar .venv em $VENV_DIR."
+  if [ -L "$VENV_DIR" ] && [ ! -e "$VENV_DIR" ]; then
+    info "Removendo symlink quebrado em $VENV_DIR e recriando .venv..."
+    rm -f "$VENV_DIR" || die "não foi possível remover o symlink quebrado em $VENV_DIR."
+  elif [ -e "$VENV_DIR" ] && [ ! -d "$VENV_DIR" ]; then
+    info "Removendo arquivo inválido em $VENV_DIR e recriando .venv..."
+    rm -f "$VENV_DIR" || die "não foi possível remover o arquivo inválido em $VENV_DIR."
+  fi
+  if [ -d "$VENV_DIR" ]; then
+    info "Recriando ambiente virtual incompleto em $VENV_DIR (venv --clear)..."
+    if ! "$PY_BIN" -m venv --clear "$VENV_DIR"; then
+      print_python_help
+      die "falha ao recriar .venv em $VENV_DIR."
+    fi
+  else
+    info "Criando ambiente virtual em $VENV_DIR..."
+    if ! "$PY_BIN" -m venv "$VENV_DIR"; then
+      print_python_help
+      die "falha ao criar .venv em $VENV_DIR."
+    fi
   fi
 fi
 
@@ -488,12 +516,23 @@ fi
 # ---------------------------------------------------------------------------
 # Comando dockpilot no PATH (wrapper copiado com caminho embutido)
 # ---------------------------------------------------------------------------
-BIN_DIR="$(make_absolute "${DOCKPILOT_BIN_DIR:-$HOME/$DEFAULT_BIN_SUBDIR}")"
 PATH_CHANGED=0
 RC_FILE=""
 INSTALLED_COMMAND="$INSTALL_DIR/scripts/dockpilot"
+BIN_DIR=""
 
 if [ "$DO_PATH" -eq 1 ]; then
+  if [ -n "${DOCKPILOT_BIN_DIR:-}" ]; then
+    case "$DOCKPILOT_BIN_DIR" in
+      "~"|"~/"*)
+        [ -n "${HOME:-}" ] || die "HOME não está definido para expandir DOCKPILOT_BIN_DIR."
+        ;;
+    esac
+    BIN_DIR="$(make_absolute "$DOCKPILOT_BIN_DIR")"
+  else
+    [ -n "${HOME:-}" ] || die "HOME não está definido para instalar o comando em ~/.local/bin; use --no-path ou defina DOCKPILOT_BIN_DIR."
+    BIN_DIR="$(make_absolute "$HOME/$DEFAULT_BIN_SUBDIR")"
+  fi
   mkdir -p "$BIN_DIR"
   WRAPPER_TMP="$BIN_DIR/.dockpilot.tmp.$$"
   "$PY_BIN" - "$INSTALL_DIR/scripts/dockpilot" "$WRAPPER_TMP" "$INSTALL_DIR" <<'PY'
@@ -527,14 +566,17 @@ PY
     *":$BIN_DIR:"*)
       ;;
     *)
-      if [ -n "${SHELL:-}" ] && [ "${SHELL##*/}" = "zsh" ]; then
-        RC_FILE="$HOME/.zshrc"
-      elif [ -f "$HOME/.bashrc" ] || { [ -n "${SHELL:-}" ] && [ "${SHELL##*/}" = "bash" ]; }; then
-        RC_FILE="$HOME/.bashrc"
+      if [ -z "${HOME:-}" ]; then
+        warn "HOME não está definido; adicione $BIN_DIR ao PATH manualmente."
       else
-        RC_FILE="$HOME/.profile"
-      fi
-      if _rc_update=$("$PY_BIN" - "$RC_FILE" "$BIN_DIR" "$HOME/.local/bin" <<'PY' 2>/dev/null
+        if [ -n "${SHELL:-}" ] && [ "${SHELL##*/}" = "zsh" ]; then
+          RC_FILE="$HOME/.zshrc"
+        elif [ -f "$HOME/.bashrc" ] || { [ -n "${SHELL:-}" ] && [ "${SHELL##*/}" = "bash" ]; }; then
+          RC_FILE="$HOME/.bashrc"
+        else
+          RC_FILE="$HOME/.profile"
+        fi
+        if _rc_update=$("$PY_BIN" - "$RC_FILE" "$BIN_DIR" "$HOME/.local/bin" <<'PY' 2>/dev/null
 import re
 import sys
 from pathlib import Path
@@ -575,12 +617,13 @@ except OSError:
     raise SystemExit(1)
 print("updated")
 PY
-      ); then
-        case "$_rc_update" in
-          updated|unchanged) PATH_CHANGED=1 ;;
-        esac
-      else
-        warn "não foi possível atualizar $RC_FILE; adicione $BIN_DIR ao PATH manualmente."
+        ); then
+          case "$_rc_update" in
+            updated|unchanged) PATH_CHANGED=1 ;;
+          esac
+        else
+          warn "não foi possível atualizar $RC_FILE; adicione $BIN_DIR ao PATH manualmente."
+        fi
       fi
       ;;
   esac

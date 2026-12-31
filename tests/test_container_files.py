@@ -1653,12 +1653,65 @@ def test_upload_api_requires_content_length_and_limits(fake_docker, monkeypatch)
         asyncio.run(_upload_raw([b"abc"], headers={"content-length": "abc"}))
     assert exc.value.status_code == 400
 
+    for invalid in ("+3", "-1", "²", "3 4"):
+        with pytest.raises(DockerError) as exc:
+            asyncio.run(_upload_raw([b"abc"], headers={"content-length": invalid}))
+        assert exc.value.status_code == 400, invalid
+
     with pytest.raises(DockerError) as exc:
         asyncio.run(
             _upload_raw([], headers={"content-length": str(cf.MAX_UPLOAD_BYTES + 1)})
         )
     assert exc.value.status_code == 413
     assert "64 MB" in exc.value.message
+
+    # Strings gigantes não devem chegar a int() (limite de dígitos/DoS).
+    with pytest.raises(DockerError) as exc:
+        asyncio.run(_upload_raw([], headers={"content-length": "9" * 10_000}))
+    assert exc.value.status_code == 413
+    assert "64 MB" in exc.value.message
+
+    ok = asyncio.run(
+        _upload_raw(
+            [b"abc"],
+            headers={"content-length": "0003"},
+            filename="zeros.txt",
+        )
+    )
+    assert ok["ok"] is True
+    assert ok["size"] == 3
+    assert fake_docker.host_path("/app/zeros.txt").read_bytes() == b"abc"
+
+
+def test_upload_api_respects_container_lock(fake_docker):
+    from docker_admin.api import containers as containers_api
+
+    fake_docker.mkdir("/app")
+    with containers_api._container_lock("app"):
+        with pytest.raises(DockerError) as exc:
+            asyncio.run(
+                _upload_raw(
+                    [b"x"],
+                    headers={"content-length": "1"},
+                    filename="bloqueado.txt",
+                )
+            )
+        assert exc.value.status_code == 409
+        assert "andamento" in exc.value.message
+    assert not fake_docker.host_path("/app/bloqueado.txt").exists()
+    assert [
+        p.name for p in fake_docker.host_path("/app").iterdir() if p.name.startswith(".dockpilot-upload-")
+    ] == []
+
+    result = asyncio.run(
+        _upload_raw(
+            [b"ok"],
+            headers={"content-length": "2"},
+            filename="liberado.txt",
+        )
+    )
+    assert result["ok"] is True
+    assert fake_docker.host_path("/app/liberado.txt").read_bytes() == b"ok"
 
 
 def test_upload_api_stream_mismatch_and_cleanup(fake_docker):

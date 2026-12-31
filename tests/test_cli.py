@@ -475,3 +475,47 @@ def test_tunnel_banners_warn_until_dns_is_confirmed(monkeypatch, capsys):
     assert "checagem de DNS desativada" in out
     assert "a definida em --auth" in out
     assert "pode levar de segundos a vários minutos" in out
+
+
+def test_cli_help_works_with_invalid_port_env(tmp_path):
+    env = _clean_env(tmp_path, DOCKPILOT_PORT="invalida")
+    result = subprocess.run(
+        [sys.executable, str(APP_PATH), "--help"],
+        cwd=PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--port" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_cli_invalid_port_env_and_flag_exit_cleanly(tmp_path):
+    for value in ("invalida", "0", "65536", "-1", "+80", "80.0"):
+        env = _clean_env(tmp_path, DOCKPILOT_PORT=value)
+        result = subprocess.run(
+            [sys.executable, str(APP_PATH), "--stop"],
+            cwd=PROJECT_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 2, (value, result.stderr)
+        assert "DOCKPILOT_PORT inválida" in result.stderr
+        assert "Traceback" not in result.stderr
+
+    for flag in ("0", "65536", "abc"):
+        result = subprocess.run(
+            [sys.executable, str(APP_PATH), "--port", flag, "--stop"],
+            cwd=PROJECT_ROOT,
+            env=_clean_env(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert result.returncode == 2, (flag, result.stderr)
+        assert "porta inválida" in result.stderr
+        assert "Traceback" not in result.stderr

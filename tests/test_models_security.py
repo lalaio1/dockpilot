@@ -5,19 +5,29 @@ from pydantic import ValidationError
 
 from docker_admin import models
 from docker_admin.models import (
+    ActionResult,
     AppSettings,
+    BulkContainerActionPayload,
+    CleanupPayload,
+    CommandResult,
+    ContainerConfigPayload,
+    ContainerCreatePayload,
     ContainerSpec,
+    DeleteResult,
     ExecPayload,
     HealthcheckConfig,
     HostTerminalPayload,
     ImageBuildPayload,
     ImagePullPayload,
+    ImageRemovePayload,
     ImageRunPayload,
     ImageTagPayload,
     NetworkAttachment,
     NetworkCreatePayload,
     PortMapping,
+    RestorePayload,
     TerminalConfig,
+    TerminalPayload,
     Ulimit,
     VolumeCreatePayload,
     VolumeMount,
@@ -349,3 +359,137 @@ def test_misc_models_validation():
         clean_str_list(123)
     with pytest.raises(ValueError):
         clean_str_list({"a": "b"})
+
+
+@pytest.mark.parametrize(
+    ("model", "payload"),
+    [
+        (TerminalConfig, {}),
+        (AppSettings, {}),
+        (PortMapping, {"container_port": "80"}),
+        (VolumeMount, {"target": "/data"}),
+        (NetworkAttachment, {"name": "net1"}),
+        (Ulimit, {"name": "nofile", "soft": 1, "hard": 1}),
+        (HealthcheckConfig, {}),
+        (ContainerSpec, {"image": "alpine"}),
+        (ContainerCreatePayload, {"spec": {"image": "alpine"}}),
+        (ContainerConfigPayload, {"spec": {"image": "alpine"}}),
+        (TerminalPayload, {"terminal": {}}),
+        (HostTerminalPayload, {}),
+        (ExecPayload, {"command": "echo ok"}),
+        (ImageRunPayload, {"image": "alpine", "command": "echo ok"}),
+        (ImagePullPayload, {"reference": "alpine"}),
+        (ImageRemovePayload, {}),
+        (ImageTagPayload, {"source": "alpine", "target": "app:1"}),
+        (ImageBuildPayload, {"tag": "app:1", "context": "/tmp"}),
+        (NetworkCreatePayload, {"name": "net1"}),
+        (VolumeCreatePayload, {}),
+        (BulkContainerActionPayload, {"names": ["app"], "action": "start"}),
+        (CleanupPayload, {"targets": ["images"]}),
+        (RestorePayload, {}),
+        (ActionResult, {}),
+        (CommandResult, {"exit_code": 0, "output": ""}),
+        (DeleteResult, {}),
+    ],
+)
+def test_strict_models_forbid_unknown_fields(model, payload):
+    assert model(**payload) is not None
+    with pytest.raises(ValidationError):
+        model(**payload, unexpected_field=True)
+
+
+def test_strict_models_reject_nested_unknown_fields():
+    for kwargs in (
+        {"image": "alpine", "volumes": [{"target": "/data", "extra": 1}]},
+        {
+            "image": "alpine",
+            "healthcheck": {"enabled": True, "command": "true", "extra": 1},
+        },
+        {
+            "image": "alpine",
+            "ulimits": [{"name": "nofile", "soft": 1, "hard": 1, "extra": 1}],
+        },
+        {"image": "alpine", "ports": [{"container_port": "80", "extra": 1}]},
+        {"image": "alpine", "networks": [{"name": "net1", "extra": 1}]},
+    ):
+        _invalid(ContainerSpec, **kwargs)
+    _invalid(ContainerCreatePayload, spec={"image": "alpine", "extra": 1})
+    _invalid(ContainerCreatePayload, spec={"image": "alpine"}, terminal={"extra": 1})
+    _invalid(RestorePayload, settings={"terminal_font_size": 16, "extra": 1})
+
+    # Perfis no backup são dicionários livres e preservam chaves extras.
+    restored = RestorePayload(
+        profiles={"app": {"spec": {"image": "alpine"}, "extra": True}}
+    )
+    assert restored.profiles["app"]["extra"] is True
+
+
+def test_volume_mount_tmpfs_options_validation_and_normalization():
+    mount = VolumeMount(
+        type="tmpfs",
+        source="/ignored",
+        target="/tmp",
+        tmpfs_options=" size=64m, ro , nosuid ,, nodev ",
+    )
+    assert mount.source == ""
+    assert mount.read_only is True
+    assert mount.tmpfs_options == "size=64m,nosuid,nodev"
+
+    rw = VolumeMount(type="tmpfs", target="/tmp", tmpfs_options="ro,rw", read_only=True)
+    assert rw.read_only is False and rw.tmpfs_options == ""
+
+    ro = VolumeMount(type="tmpfs", target="/tmp", tmpfs_options="rw,ro")
+    assert ro.read_only is True and ro.tmpfs_options == ""
+
+    assert (
+        VolumeMount(
+            type="tmpfs",
+            target="/tmp",
+            tmpfs_options="size=64m,mode=1777,uid=1000,gid=1000,noexec",
+        ).tmpfs_options
+        == "size=64m,mode=1777,uid=1000,gid=1000,noexec"
+    )
+    assert (
+        VolumeMount(
+            type="tmpfs", target="/tmp", tmpfs_options=",".join(["x"] * 64)
+        ).tmpfs_options
+        == ",".join(["x"] * 64)
+    )
+
+    for bad in (
+        "-o",
+        "--foo",
+        "bad token",
+        "a=b=c",
+        "size=",
+        "=64m",
+        "a\nb",
+        "a\x00",
+        "a" * 129,
+        ",".join(["x"] * 65),
+        "a" * 1025,
+    ):
+        _invalid(VolumeMount, type="tmpfs", target="/tmp", tmpfs_options=bad)
+
+    for typ, extra in (
+        ("bind", {"source": "/srv/data"}),
+        ("volume", {"source": "dados"}),
+    ):
+        _invalid(
+            VolumeMount,
+            type=typ,
+            target="/data",
+            tmpfs_options="size=64m",
+            **extra,
+        )
+
+
+def test_ulimit_soft_hard_relationships():
+    assert Ulimit(name="nofile", soft=-1, hard=-1).soft == -1
+    assert Ulimit(name="nofile", soft=0, hard=-1).hard == -1
+    assert Ulimit(name="nofile", soft=1024, hard=-1).hard == -1
+    assert Ulimit(name="nofile", soft=7, hard=7).hard == 7
+    assert Ulimit(name="nofile", soft=0, hard=1).hard == 1
+
+    _invalid(Ulimit, name="nofile", soft=-1, hard=1024)
+    _invalid(Ulimit, name="nofile", soft=1025, hard=1024)

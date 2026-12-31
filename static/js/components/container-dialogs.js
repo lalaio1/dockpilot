@@ -94,14 +94,17 @@ export function openExecModal(container) {
   const alertEl = modal.body.querySelector(".js-exec-alert");
 
   let lastOutput = "";
+  let executing = false;
 
   async function execute() {
+    if (executing) return;
     const command = commandEl.value.trim();
     if (!command) {
       showInlineAlert(alertEl, "Digite um comando para executar.", "error");
       commandEl.focus();
       return;
     }
+    executing = true;
     const timeout = Math.min(300, Math.max(1, Number(timeoutEl.value) || 30));
     showInlineAlert(alertEl, "");
     runBtn.disabled = true;
@@ -134,6 +137,7 @@ export function openExecModal(container) {
       statusEl.textContent = "—";
       showInlineAlert(alertEl, error?.message || "Falha ao executar o comando.", "error", error?.hint || "");
     } finally {
+      executing = false;
       setButtonLoading(runBtn, false);
       runBtn.disabled = !running;
     }
@@ -143,6 +147,7 @@ export function openExecModal(container) {
   commandEl.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
+      if (event.repeat) return;
       execute();
     }
   });
@@ -234,11 +239,12 @@ export function openContainerDrawer(initialContainer, options = {}) {
   let loadingLogs = false;
   let details = null;
   let activeTab = initialTab;
+  const previouslyFocused = document.activeElement;
 
   const overlay = document.createElement("div");
   overlay.className = "drawer-overlay";
   overlay.innerHTML = `
-    <aside class="drawer" role="dialog" aria-modal="true" aria-label="Detalhes do container ${escapeHtml(name)}">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-label="Detalhes do container ${escapeHtml(name)}" tabindex="-1">
       <div class="drawer-head">
         <div class="avatar avatar-running" data-drawer-avatar>${icon("box", 18)}</div>
         <div class="drawer-title">
@@ -267,6 +273,11 @@ export function openContainerDrawer(initialContainer, options = {}) {
   `;
   document.getElementById("modal-root").appendChild(overlay);
   lockScroll();
+  requestAnimationFrame(() => {
+    if (closed) return;
+    const target = overlay.querySelector('[data-drawer="close"]') || overlay.querySelector(".drawer");
+    try { target?.focus({ preventScroll: true }); } catch { /* ignore */ }
+  });
 
   const $ = (selector) => overlay.querySelector(selector);
   const bodyEl = $("[data-drawer-body]");
@@ -318,6 +329,11 @@ export function openContainerDrawer(initialContainer, options = {}) {
     logsState.loaded = true;
     logsState.lastError = null;
     updateLogsOutput({ scroll: true });
+  }
+
+  function onLogsVisibilityChange() {
+    if (closed || document.hidden || !logsState.follow || activeTab !== "logs") return;
+    if (!logsState.streamAbort) startLogsFollow({ reset: true });
   }
 
   async function startLogsFollow({ reset = false } = {}) {
@@ -396,17 +412,47 @@ export function openContainerDrawer(initialContainer, options = {}) {
     closed = true;
     stopLogsFollow();
     document.removeEventListener("keydown", onKeydown);
+    document.removeEventListener("visibilitychange", onLogsVisibilityChange);
     overlay.remove();
     unlockScroll();
+    if (previouslyFocused && typeof previouslyFocused.focus === "function" && document.contains(previouslyFocused)) {
+      try { previouslyFocused.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
   }
 
   function onKeydown(event) {
     if (event.defaultPrevented) return;
-    if (event.key === "Escape" && !document.querySelector(".modal-overlay, .terminal-overlay")) {
+    if (document.querySelector(".modal-overlay, .terminal-overlay")) return;
+    if (event.key === "Escape") {
       close();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusables = Array.from(
+      overlay.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => !el.hidden && el.getClientRects().length > 0);
+    if (!focusables.length) {
+      event.preventDefault();
+      overlay.querySelector(".drawer")?.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !overlay.contains(active)) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (active === last || !overlay.contains(active)) {
+      event.preventDefault();
+      first.focus({ preventScroll: true });
     }
   }
   document.addEventListener("keydown", onKeydown);
+  document.addEventListener("visibilitychange", onLogsVisibilityChange);
 
   overlay.addEventListener("mousedown", (event) => {
     if (event.target === overlay) close();
@@ -414,16 +460,18 @@ export function openContainerDrawer(initialContainer, options = {}) {
 
   function currentState() {
     const state = details?.inspect?.State || {};
-    return String(state.Status || "unknown").toLowerCase();
+    const fallback = details ? "unknown" : initialContainer.state || "unknown";
+    return String(state.Status || fallback).toLowerCase();
   }
 
   function syncHeader() {
     setButtonLoading(toggleBtn, false);
     const state = currentState();
     const running = state === "running";
-    avatarEl.className = `avatar ${running ? "avatar-running" : state === "paused" ? "avatar-paused" : ""}`;
+    const paused = state === "paused";
+    avatarEl.className = `avatar ${running ? "avatar-running" : paused ? "avatar-paused" : ""}`;
     subEl.innerHTML = `${escapeHtml(initialContainer.image)} &nbsp; ${iconBadge(state)}`;
-    toggleBtn.innerHTML = `${icon(running ? "stop" : "play", 14)} <span data-toggle-label>${running ? "Parar" : "Iniciar"}</span>`;
+    toggleBtn.innerHTML = `${icon(running ? "stop" : "play", 14)} <span data-toggle-label>${running ? "Parar" : paused ? "Retomar" : "Iniciar"}</span>`;
     terminalBtn.disabled = !running;
     terminalBtn.title = running ? "Abrir terminal interativo" : "Inicie o container para abrir o terminal";
     if (filesBtn) {
@@ -617,7 +665,9 @@ export function openContainerDrawer(initialContainer, options = {}) {
         if (filtered.text) out.textContent = filtered.text;
         else out.textContent = filtered.filtered ? "(nenhuma linha corresponde ao filtro)" : "(sem saída)";
         if (scroll) requestAnimationFrame(() => { out.scrollTop = out.scrollHeight; });
-      } else if (!logsState.lastError) {
+      } else if (logsState.lastError) {
+        out.textContent = logsState.lastError;
+      } else {
         out.textContent = "Carregando logs…";
       }
     }
@@ -678,7 +728,7 @@ export function openContainerDrawer(initialContainer, options = {}) {
           <span class="toolbar-spacer"></span>
           <button type="button" class="btn btn-secondary btn-sm${hasSecrets ? "" : " hidden"}" id="logs-reveal" aria-pressed="${logsState.reveal}">${icon(logsState.reveal ? "eye-off" : "eye", 14)} ${logsState.reveal ? "Ocultar valores" : "Revelar valores"}</button>
           <button type="button" class="btn btn-secondary btn-sm" id="logs-refresh" title="Recarregar logs">${icon("refresh-cw", 14)} Atualizar</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="logs-copy" title="Copiar saída completa" ${logsState.loaded ? "" : "disabled"}>${icon("copy", 14)} Copiar</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="logs-copy" title="Copiar logs exibidos" ${logsState.loaded ? "" : "disabled"}>${icon("copy", 14)} Copiar</button>
           <button type="button" class="btn btn-secondary btn-sm" id="logs-download" title="Baixar log como arquivo .log" ${logsState.loaded ? "" : "disabled"}>${icon("download", 14)} Baixar</button>
         </div>
         <div class="logs-filter-row">
@@ -749,7 +799,9 @@ export function openContainerDrawer(initialContainer, options = {}) {
       else fetchLogs();
     });
     bodyEl.querySelector("#logs-copy").addEventListener("click", () => {
-      if (logsState.loaded) copyWithToast(logsState.text || "", "Logs copiados.");
+      if (!logsState.loaded) return;
+      const filtered = currentLogsDisplay();
+      copyWithToast(filtered.text || "(sem saída)", "Logs copiados.");
     });
     bodyEl.querySelector("#logs-download").addEventListener("click", () => downloadLogs());
     if (logsState.follow) startLogsFollow({ reset: true });
@@ -831,8 +883,9 @@ export function openContainerDrawer(initialContainer, options = {}) {
       revealBtn.innerHTML = `${icon(next ? "eye-off" : "eye", 14)} ${next ? "Ocultar valores" : "Revelar valores"}`;
       if (outputEl) outputEl.textContent = next ? full : masked;
     });
-    // O botão de copiar sempre copia o JSON completo, sem mascaramento.
-    bodyEl.querySelector("#json-copy").addEventListener("click", () => copyWithToast(full, "JSON copiado."));
+    const copyBtn = bodyEl.querySelector("#json-copy");
+    copyBtn.title = "Copia o JSON exibido (valores mascarados salvo se revelados)";
+    copyBtn.addEventListener("click", () => copyWithToast(outputEl?.textContent || masked, "JSON copiado."));
   }
 
   /* Eventos */
@@ -901,10 +954,13 @@ export function openContainerDrawer(initialContainer, options = {}) {
     } else if (action === "host-terminal") {
       openHostTerminalModal({ name, image: initialContainer.image });
     } else if (action === "toggle") {
-      const running = currentState() === "running";
-      setButtonLoading(actionEl, true, running ? "Parando…" : "Iniciando…");
+      const state = currentState();
+      const running = state === "running";
+      const paused = state === "paused";
+      const nextAction = running ? "stop" : paused ? "unpause" : "start";
+      setButtonLoading(actionEl, true, running ? "Parando…" : paused ? "Retomando…" : "Iniciando…");
       try {
-        const response = await api.containers.action(name, running ? "stop" : "start");
+        const response = await api.containers.action(name, nextAction);
         toast(response.message || "Ação concluída.", "success");
         await loadDetails(false);
         if (activeTab === "logs") logsState.loaded = false;

@@ -33,3 +33,8 @@ export const appState = {
   navigating: false,
   authEnabled: false,
 };
+
+/** Indica se ações destrutivas rápidas devem pedir confirmação. */
+export function shouldConfirmDestructive() {
+  return appState.settings?.confirm_destructive !== false;
+}

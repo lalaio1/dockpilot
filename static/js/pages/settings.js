@@ -489,7 +489,7 @@ export async function settingsPage(ctx) {
               })}
             </div>
             <div class="settings-switches mt-12">
-              ${switchHtml("confirm_destructive", "Confirmar ações destrutivas", "Exibe diálogos de confirmação antes de remover containers, imagens, volumes ou redes.")}
+              ${switchHtml("confirm_destructive", "Confirmar ações destrutivas", "Exibe diálogos de confirmação para ações destrutivas rápidas (parar/reiniciar em lote, limpar recursos, encerrar processos e remover redes). Remoções com opções próprias continuam exibindo seu modal.")}
             </div>
           </section>
 

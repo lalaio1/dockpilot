@@ -12,6 +12,7 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 SYSCTL_KEY_RE = re.compile(r"^[a-zA-Z0-9_./-]+$")
 DURATION_RE = re.compile(r"^(?:\d+(?:ns|us|µs|μs|ms|s|m|h))+$")
 VOLUME_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
+TMPFS_OPTION_RE = re.compile(r"^[A-Za-z0-9_.%+-]+(?:=[A-Za-z0-9_.%+-]+)?$")
 IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 PLATFORM_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){1,2}$"
@@ -147,7 +148,11 @@ def _validate_port(value: str, label: str, *, optional: bool = False) -> str:
     return str(number)
 
 
-class TerminalConfig(BaseModel):
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TerminalConfig(StrictModel):
 
     shell: str = ""
     init_commands: list[str] = Field(default_factory=list)
@@ -176,7 +181,7 @@ class TerminalConfig(BaseModel):
         return _validate_env(v)
 
 
-class AppSettings(BaseModel):
+class AppSettings(StrictModel):
     default_shell: str = ""
     default_terminal_commands: list[str] = Field(default_factory=list)
     default_run_init: bool = True
@@ -257,7 +262,7 @@ def _validate_labels(v: Any) -> dict[str, str]:
     return result
 
 
-class PortMapping(BaseModel):
+class PortMapping(StrictModel):
     host_ip: str = ""
     host_port: str = ""
     container_port: str
@@ -290,11 +295,12 @@ class PortMapping(BaseModel):
         return self
 
 
-class VolumeMount(BaseModel):
+class VolumeMount(StrictModel):
     type: Literal["bind", "volume", "tmpfs"] = "volume"
     source: str = ""
     target: str
     read_only: bool = False
+    tmpfs_options: str = ""
 
     @field_validator("source", "target", mode="before")
     @classmethod
@@ -303,6 +309,30 @@ class VolumeMount(BaseModel):
         if len(text) > MAX_PATH or _has_control(text) or any(ch in text for ch in ":\x00"):
             raise ValueError("Caminho inválido.")
         return text
+
+    @field_validator("tmpfs_options", mode="before")
+    @classmethod
+    def _tmpfs_options(cls, v: Any) -> str:
+        text = _clean_text(v)
+        if not text:
+            return ""
+        if len(text) > 1024 or _has_control(text):
+            raise ValueError("Opções de tmpfs inválidas.")
+        tokens: list[str] = []
+        for part in text.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if (
+                len(token) > 128
+                or token.startswith("-")
+                or not TMPFS_OPTION_RE.match(token)
+            ):
+                raise ValueError(f"Opção de tmpfs inválida: {token[:80]!r}")
+            tokens.append(token)
+        if len(tokens) > 64:
+            raise ValueError("Limite de opções de tmpfs excedido.")
+        return ",".join(tokens)
 
     @model_validator(mode="after")
     def _check(self) -> "VolumeMount":
@@ -325,11 +355,21 @@ class VolumeMount(BaseModel):
             )
         if self.type == "tmpfs":
             self.source = ""
-            self.read_only = False
+            options: list[str] = []
+            for token in (self.tmpfs_options.split(",") if self.tmpfs_options else []):
+                if token == "ro":
+                    self.read_only = True
+                elif token == "rw":
+                    self.read_only = False
+                elif token:
+                    options.append(token)
+            self.tmpfs_options = ",".join(options)
+        elif self.tmpfs_options:
+            raise ValueError("Opções de tmpfs só podem ser usadas com montagens tmpfs.")
         return self
 
 
-class NetworkAttachment(BaseModel):
+class NetworkAttachment(StrictModel):
     name: str
     ipv4_address: str = ""
     aliases: list[str] = Field(default_factory=list)
@@ -364,7 +404,7 @@ class NetworkAttachment(BaseModel):
         return aliases
 
 
-class Ulimit(BaseModel):
+class Ulimit(StrictModel):
     name: str
     soft: int = Field(ge=-1, le=2**31 - 1)
     hard: int = Field(ge=-1, le=2**31 - 1)
@@ -377,8 +417,18 @@ class Ulimit(BaseModel):
             raise ValueError(f"Nome de ulimit inválido: {text!r}")
         return text
 
+    @model_validator(mode="after")
+    def _check(self) -> "Ulimit":
+        if self.hard == -1:
+            return self
+        if self.soft == -1:
+            raise ValueError("Limite soft ilimitado (-1) exige limite hard também ilimitado (-1).")
+        if self.soft > self.hard:
+            raise ValueError("O limite soft deve ser menor ou igual ao limite hard.")
+        return self
 
-class HealthcheckConfig(BaseModel):
+
+class HealthcheckConfig(StrictModel):
     enabled: bool = False
     command: str = ""
     interval: str = "30s"
@@ -409,7 +459,7 @@ class HealthcheckConfig(BaseModel):
         return self
 
 
-class ContainerSpec(BaseModel):
+class ContainerSpec(StrictModel):
     name: str = ""
     image: str
     command: list[str] = Field(default_factory=list)
@@ -681,22 +731,22 @@ class ContainerSpec(BaseModel):
         return self
 
 
-class ContainerCreatePayload(BaseModel):
+class ContainerCreatePayload(StrictModel):
     spec: ContainerSpec
     terminal: TerminalConfig = Field(default_factory=TerminalConfig)
 
 
-class ContainerConfigPayload(BaseModel):
+class ContainerConfigPayload(StrictModel):
     spec: ContainerSpec
     terminal: TerminalConfig = Field(default_factory=TerminalConfig)
     apply: bool = False
 
 
-class TerminalPayload(BaseModel):
+class TerminalPayload(StrictModel):
     terminal: TerminalConfig
 
 
-class HostTerminalPayload(BaseModel):
+class HostTerminalPayload(StrictModel):
 
     shell: str = ""
 
@@ -711,7 +761,7 @@ class HostTerminalPayload(BaseModel):
         return text
 
 
-class ExecPayload(BaseModel):
+class ExecPayload(StrictModel):
     command: str = Field(min_length=1, max_length=20000)
     shell: bool = True
     timeout: int = Field(default=30, ge=1, le=300)
@@ -727,7 +777,7 @@ class ExecPayload(BaseModel):
         return text
 
 
-class ImageRunPayload(BaseModel):
+class ImageRunPayload(StrictModel):
     image: str
     command: str = Field(min_length=1, max_length=20000)
     shell: bool = True
@@ -749,7 +799,7 @@ class ImageRunPayload(BaseModel):
         return text
 
 
-class ImagePullPayload(BaseModel):
+class ImagePullPayload(StrictModel):
     reference: str
     platform: str = ""
 
@@ -764,11 +814,11 @@ class ImagePullPayload(BaseModel):
         return validate_platform(v)
 
 
-class ImageRemovePayload(BaseModel):
+class ImageRemovePayload(StrictModel):
     force: bool = False
 
 
-class ImageTagPayload(BaseModel):
+class ImageTagPayload(StrictModel):
     source: str
     target: str
 
@@ -778,7 +828,7 @@ class ImageTagPayload(BaseModel):
         return validate_image_ref(str(v) if v is not None else "")
 
 
-class ImageBuildPayload(BaseModel):
+class ImageBuildPayload(StrictModel):
     tag: str
     context: str
     dockerfile: str = ""
@@ -831,7 +881,7 @@ class ImageBuildPayload(BaseModel):
         return self
 
 
-class NetworkCreatePayload(BaseModel):
+class NetworkCreatePayload(StrictModel):
     name: str
     driver: str = "bridge"
     subnet: str = ""
@@ -908,7 +958,7 @@ class NetworkCreatePayload(BaseModel):
         return self
 
 
-class VolumeCreatePayload(BaseModel):
+class VolumeCreatePayload(StrictModel):
     name: str = ""
     driver: str = "local"
     labels: dict[str, str] = Field(default_factory=dict)
@@ -937,7 +987,7 @@ class VolumeCreatePayload(BaseModel):
         return _validate_labels(v)
 
 
-class BulkContainerActionPayload(BaseModel):
+class BulkContainerActionPayload(StrictModel):
 
     names: list[str]
     action: Literal["start", "stop", "restart", "pause", "unpause"]
@@ -965,7 +1015,7 @@ class BulkContainerActionPayload(BaseModel):
         return result
 
 
-class CleanupPayload(BaseModel):
+class CleanupPayload(StrictModel):
 
     targets: list[Literal["containers", "images", "volumes", "networks", "builder"]]
     all_images: bool = False
@@ -990,7 +1040,7 @@ class CleanupPayload(BaseModel):
         return result
 
 
-class RestorePayload(BaseModel):
+class RestorePayload(StrictModel):
 
     settings: AppSettings | None = None
     profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -1016,13 +1066,13 @@ class RestorePayload(BaseModel):
         return out
 
 
-class ActionResult(BaseModel):
+class ActionResult(StrictModel):
     ok: bool = True
     message: str = ""
     output: str = ""
 
 
-class CommandResult(BaseModel):
+class CommandResult(StrictModel):
     exit_code: int
     output: str
     truncated: bool = False

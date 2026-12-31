@@ -9,8 +9,27 @@ import secrets
 import signal
 import stat
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+
+def _port_type(value: str) -> int:
+    message = "porta inválida; use um número inteiro entre 1 e 65535."
+    text = str(value).strip()
+    if not text or not text.isascii() or not text.isdigit():
+        raise argparse.ArgumentTypeError(message)
+    digits = text.lstrip("0")
+    if not digits:
+        number = 0
+    elif len(digits) > 5:
+        raise argparse.ArgumentTypeError(message)
+    else:
+        number = int(digits)
+    if not 1 <= number <= 65535:
+        raise argparse.ArgumentTypeError(message)
+    return number
 
 
 def _pid_path() -> Path:
@@ -50,10 +69,72 @@ def _read_tunnel_pid(pid_file: Path) -> int | None:
     return _as_pid(data.get("tunnel_pid"))
 
 
+@contextmanager
+def _pid_file_lock(pid_file: Path):
+    lock_path = pid_file.with_name(f"{pid_file.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise RuntimeError(
+            "Não foi possível obter o bloqueio do arquivo de PID do DockPilot."
+        ) from exc
+    try:
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _write_pid_data(pid_file: Path, data: dict) -> None:
-    pid_file.write_text(json.dumps(data), encoding="utf-8")
     from docker_admin import platform_compat as plat
 
+    payload = json.dumps(data)
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{pid_file.name}.", suffix=".tmp", dir=str(pid_file.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, pid_file)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     if plat.is_windows():
         return
     try:
@@ -244,39 +325,44 @@ def acquire_pid_file(
     from docker_admin import platform_compat as plat
 
     pid_file = _pid_path()
-    if pid_file.exists():
-        existing_data = _read_pid_data(pid_file)
-        existing = _as_pid(existing_data.get("pid")) if existing_data else None
-        existing_start = existing_data.get("process_start") if existing_data else None
-        if (
-            existing
-            and existing != os.getpid()
-            and _pid_is_dockpilot(existing, existing_start)
-        ):
-            try:
-                old = json.loads(pid_file.read_text(encoding="utf-8"))
-                where = f"http://{old.get('host', host)}:{old.get('port', port)}"
-            except Exception:
-                where = "em execução"
-            run_cmd = plat.run_command()
-            raise RuntimeError(
-                f"O DockPilot já está em execução (PID {existing}, {where}). "
-                f"Use {run_cmd} --stop para encerrá-lo antes de iniciar outra instância."
+    with _pid_file_lock(pid_file):
+        if pid_file.exists():
+            existing_data = _read_pid_data(pid_file)
+            existing = _as_pid(existing_data.get("pid")) if existing_data else None
+            existing_start = (
+                existing_data.get("process_start") if existing_data else None
             )
-    tunnel_pid_value = _as_pid(tunnel_pid)
-    data = {
-        "pid": os.getpid(),
-        "process_start": plat.process_start_time(os.getpid()),
-        "host": host,
-        "port": int(port),
-        "tunnel": bool(tunnel),
-        "tunnel_pid": tunnel_pid_value,
-        "tunnel_start": (
-            plat.process_start_time(tunnel_pid_value) if tunnel_pid_value else None
-        ),
-        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    _write_pid_data(pid_file, data)
+            if (
+                existing
+                and existing != os.getpid()
+                and _pid_is_dockpilot(existing, existing_start)
+            ):
+                try:
+                    old = json.loads(pid_file.read_text(encoding="utf-8"))
+                    where = f"http://{old.get('host', host)}:{old.get('port', port)}"
+                except Exception:
+                    where = "em execução"
+                run_cmd = plat.run_command()
+                raise RuntimeError(
+                    f"O DockPilot já está em execução (PID {existing}, {where}). "
+                    f"Use {run_cmd} --stop para encerrá-lo antes de iniciar outra instância."
+                )
+        tunnel_pid_value = _as_pid(tunnel_pid)
+        data = {
+            "pid": os.getpid(),
+            "process_start": plat.process_start_time(os.getpid()),
+            "host": host,
+            "port": int(port),
+            "tunnel": bool(tunnel),
+            "tunnel_pid": tunnel_pid_value,
+            "tunnel_start": (
+                plat.process_start_time(tunnel_pid_value)
+                if tunnel_pid_value
+                else None
+            ),
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _write_pid_data(pid_file, data)
     return pid_file
 
 
@@ -589,9 +675,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--port",
-        type=int,
-        default=int(os.environ.get("DOCKPILOT_PORT", "8765")),
-        help="Porta HTTP (padrão: 8765).",
+        type=_port_type,
+        default=None,
+        help="Porta HTTP (padrão: 8765 ou DOCKPILOT_PORT).",
     )
     parser.add_argument(
         "--reload",
@@ -641,6 +727,13 @@ def main() -> None:
         help="Encerra a instância do DockPilot em execução e o túnel associado.",
     )
     args = parser.parse_args()
+
+    if args.port is None:
+        raw_port = os.environ.get("DOCKPILOT_PORT", "8765")
+        try:
+            args.port = _port_type(raw_port)
+        except argparse.ArgumentTypeError as exc:
+            parser.error(f"DOCKPILOT_PORT inválida ({raw_port!r}): {exc}")
 
     if args.stop:
         raise SystemExit(stop_instance())

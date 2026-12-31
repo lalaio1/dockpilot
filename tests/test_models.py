@@ -49,7 +49,7 @@ def test_port_mapping_validation():
 
 def test_volume_mount_validation():
     tmpfs = VolumeMount(type="tmpfs", source="/ignored", target="/tmp", read_only=True)
-    assert tmpfs.source == "" and tmpfs.read_only is False
+    assert tmpfs.source == "" and tmpfs.read_only is True
     with pytest.raises(ValidationError):
         VolumeMount(type="bind", target="/data")
     with pytest.raises(ValidationError):

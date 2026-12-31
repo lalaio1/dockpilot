@@ -289,54 +289,59 @@ async def upload_file(
             hint="Envie o arquivo com o cabeçalho Content-Length.",
         )
     value = raw_length.strip()
-    if not value.isdigit():
+    if not value or not value.isascii() or not value.isdigit():
         raise DockerError("Cabeçalho Content-Length inválido.", status_code=400)
-    size = int(value)
-    if size > cf.MAX_UPLOAD_BYTES:
+    normalized = value.lstrip("0") or "0"
+    limit_text = str(cf.MAX_UPLOAD_BYTES)
+    if len(normalized) > len(limit_text) or (
+        len(normalized) == len(limit_text) and normalized > limit_text
+    ):
         raise DockerError(
             f"Arquivo grande demais para upload (limite de {cf._limit_label(cf.MAX_UPLOAD_BYTES)}).",
             status_code=413,
             hint="Envie um arquivo menor.",
         )
+    size = int(normalized)
 
-    session = await run_in_threadpool(
-        cf.start_upload, name, path, filename, overwrite, size
-    )
-    received = 0
-    try:
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            received += len(chunk)
-            if received > size:
+    with _container_lock(name):
+        session = await run_in_threadpool(
+            cf.start_upload, name, path, filename, overwrite, size
+        )
+        received = 0
+        try:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                received += len(chunk)
+                if received > size:
+                    raise DockerError(
+                        "O corpo enviado excede o tamanho declarado.", status_code=400
+                    )
+                try:
+                    await run_in_threadpool(session.write, chunk)
+                except (BrokenPipeError, OSError):
+                    session.close_stdin()
+                    result = await run_in_threadpool(session.finish, 10.0)
+                    if result.returncode != 0:
+                        cf._raise_exec_error(result)
+                    raise DockerError(
+                        "Não foi possível enviar o arquivo para o container.",
+                        status_code=400,
+                    )
+            if received != size:
                 raise DockerError(
-                    "O corpo enviado excede o tamanho declarado.", status_code=400
+                    "O upload ficou incompleto. Tente novamente.", status_code=400
                 )
-            try:
-                await run_in_threadpool(session.write, chunk)
-            except (BrokenPipeError, OSError):
-                session.close_stdin()
-                result = await run_in_threadpool(session.finish, 10.0)
-                if result.returncode != 0:
-                    cf._raise_exec_error(result)
-                raise DockerError(
-                    "Não foi possível enviar o arquivo para o container.",
-                    status_code=400,
-                )
-        if received != size:
+            await run_in_threadpool(session.close_stdin)
+            return await run_in_threadpool(cf.complete_upload, session)
+        except DockerError:
+            await run_in_threadpool(session.abort)
+            raise
+        except Exception as exc:
+            await run_in_threadpool(session.abort)
             raise DockerError(
-                "O upload ficou incompleto. Tente novamente.", status_code=400
-            )
-        await run_in_threadpool(session.close_stdin)
-        return await run_in_threadpool(cf.complete_upload, session)
-    except DockerError:
-        await run_in_threadpool(session.abort)
-        raise
-    except Exception as exc:
-        await run_in_threadpool(session.abort)
-        raise DockerError(
-            "O upload foi interrompido. Tente novamente.", status_code=400
-        ) from exc
-    except BaseException:
-        await run_in_threadpool(session.abort)
-        raise
+                "O upload foi interrompido. Tente novamente.", status_code=400
+            ) from exc
+        except BaseException:
+            await run_in_threadpool(session.abort)
+            raise

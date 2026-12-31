@@ -492,3 +492,135 @@ def test_help_lists_security_flags(cli_isolated, monkeypatch, capsys):
     else:
         assert "0600" in out
     assert not (cli_isolated / "dockpilot.pid").exists()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (1, 1),
+        ("1", 1),
+        ("80", 80),
+        ("0080", 80),
+        (" 8765 ", 8765),
+        ("65535", 65535),
+    ],
+)
+def test_port_type_accepts_valid_values(raw, expected):
+    assert cli._port_type(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "0",
+        "000",
+        "65536",
+        "70000",
+        "-1",
+        "+80",
+        "80.0",
+        "abc",
+        "80 80",
+        "²",
+        "9" * 10_000,
+        "0" * 10_000,
+    ],
+)
+def test_port_type_rejects_invalid_values(raw):
+    with pytest.raises(cli.argparse.ArgumentTypeError):
+        cli._port_type(raw)
+
+
+def test_main_uses_env_port_and_flag_overrides_invalid_env(cli_isolated, monkeypatch):
+    monkeypatch.setenv("DOCKPILOT_PORT", " 9124 ")
+    stub = _run_main(monkeypatch, ["--host", "127.0.0.1"])
+    assert stub.calls[0]["args"].port == 9124
+    assert stub.calls[0]["pid_data"]["port"] == 9124
+
+    monkeypatch.setenv("DOCKPILOT_PORT", "invalida")
+    stub = _run_main(monkeypatch, ["--host", "127.0.0.1", "--port", "9125"])
+    assert stub.calls[0]["args"].port == 9125
+    assert stub.calls[0]["pid_data"]["port"] == 9125
+
+
+def test_main_rejects_invalid_env_port(cli_isolated, monkeypatch, capsys):
+    monkeypatch.setenv("DOCKPILOT_PORT", "invalida")
+    monkeypatch.setattr(
+        cli, "_start_server", lambda *a, **k: pytest.fail("servidor não deveria iniciar")
+    )
+    _expect_exit(monkeypatch, ["--host", "127.0.0.1"], 2)
+    err = capsys.readouterr().err
+    assert "DOCKPILOT_PORT inválida" in err
+    assert not (cli_isolated / "dockpilot.pid").exists()
+
+
+def test_write_pid_data_is_atomic_and_cleans_temp_on_replace_failure(tmp_path, monkeypatch):
+    pid_file = tmp_path / "dockpilot.pid"
+    pid_file.write_text("original", encoding="utf-8")
+    real_replace = os.replace
+    replaced = []
+
+    def failing_replace(src, dst):
+        replaced.append((Path(src), Path(dst)))
+        raise OSError("falha ao substituir")
+
+    monkeypatch.setattr(cli.os, "replace", failing_replace)
+    with pytest.raises(OSError, match="falha ao substituir"):
+        cli._write_pid_data(pid_file, {"pid": 1})
+
+    assert replaced and replaced[0][1] == pid_file
+    assert replaced[0][0].name.startswith(".dockpilot.pid.")
+    assert pid_file.read_text(encoding="utf-8") == "original"
+    assert [path.name for path in tmp_path.iterdir()] == ["dockpilot.pid"]
+
+    monkeypatch.setattr(cli.os, "replace", real_replace)
+    cli._write_pid_data(pid_file, {"pid": 2})
+    assert json.loads(pid_file.read_text(encoding="utf-8")) == {"pid": 2}
+    assert [path.name for path in tmp_path.iterdir()] == ["dockpilot.pid"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fcntl.flock é POSIX")
+def test_pid_file_lock_serializes_and_releases(cli_isolated, monkeypatch):
+    import fcntl
+
+    pid_file = cli_isolated / "dockpilot.pid"
+    lock_path = pid_file.with_name(pid_file.name + ".lock")
+    real_write = cli._write_pid_data
+    observed = []
+
+    def checking_write(target, data):
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        observed.append(True)
+        real_write(target, data)
+
+    monkeypatch.setattr(cli, "_write_pid_data", checking_write)
+    acquired = cli.acquire_pid_file("127.0.0.1", 8765, False)
+    assert acquired == pid_file
+    assert observed == [True]
+    assert lock_path.is_file()
+
+    fd = os.open(lock_path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="valida escolha por os.name em POSIX")
+def test_pid_file_lock_uses_os_name_even_if_platform_mocked(tmp_path, monkeypatch):
+    from docker_admin import platform_compat as plat
+
+    monkeypatch.setattr(plat, "is_windows", lambda: True)
+    pid_file = tmp_path / "dockpilot.pid"
+    with cli._pid_file_lock(pid_file):
+        assert (tmp_path / "dockpilot.pid.lock").is_file()
+    with cli._pid_file_lock(pid_file):
+        pass

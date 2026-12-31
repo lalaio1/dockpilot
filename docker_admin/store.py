@@ -161,7 +161,11 @@ class ProfileStore:
 
     def _load(self) -> dict[str, dict[str, Any]]:
         raw = _read_json(self.path, label="perfis")
-        if isinstance(raw, dict) and isinstance(raw.get("profiles"), dict):
+        if (
+            isinstance(raw, dict)
+            and raw.get("version") == 1
+            and isinstance(raw.get("profiles"), dict)
+        ):
             profiles = raw["profiles"]
         elif isinstance(raw, dict):
             profiles = raw

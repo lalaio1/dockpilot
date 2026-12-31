@@ -61,7 +61,13 @@ def build_create_args(spec: ContainerSpec, *, name_override: str | None = None) 
 
     for volume in spec.volumes:
         if volume.type == "tmpfs":
-            args += ["--tmpfs", volume.target]
+            options = [volume.tmpfs_options] if volume.tmpfs_options else []
+            if volume.read_only:
+                options.insert(0, "ro")
+            tmpfs_value = (
+                f"{volume.target}:{','.join(options)}" if options else volume.target
+            )
+            args += ["--tmpfs", tmpfs_value]
             continue
         source = f"{volume.source}:" if volume.source else ""
         suffix = ":ro" if volume.read_only else ""
@@ -108,7 +114,7 @@ def build_create_args(spec: ContainerSpec, *, name_override: str | None = None) 
     if spec.memory_reservation_mb is not None:
         args += ["--memory-reservation", f"{spec.memory_reservation_mb}m"]
     if spec.cpus is not None:
-        args += ["--cpus", f"{spec.cpus:g}"]
+        args += ["--cpus", f"{spec.cpus:.15g}"]
     if spec.cpu_shares is not None:
         args += ["--cpu-shares", str(spec.cpu_shares)]
     if spec.cpuset_cpus:
@@ -240,40 +246,42 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
     short_id = container_id[:12]
 
     network_mode_raw = str(host.get("NetworkMode") or "")
+    networks: list[dict[str, Any]] = []
     if network_mode_raw.startswith("container:"):
         network_mode = network_mode_raw
-        networks: list[dict[str, Any]] = []
     elif network_mode_raw in ("", "default", "bridge", "host", "none"):
         network_mode = "" if network_mode_raw in ("", "default") else network_mode_raw
-        networks = []
     else:
         network_mode = ""
-        networks = []
 
-    if network_mode not in ("host",):
+    if network_mode not in ("host", "none") and not network_mode.startswith("container:"):
         for net_name, net_data in (net_settings.get("Networks") or {}).items():
             if net_name in ("bridge", "host", "none") or net_name.startswith("container:"):
                 continue
-            if network_mode_raw == net_name or network_mode_raw not in ("", "default", "bridge", "host", "none"):
-                aliases = []
-                for alias in (net_data or {}).get("Aliases") or []:
-                    alias = str(alias)
-                    if not alias or alias == container_name or alias == container_id:
-                        continue
-                    if short_id and container_id.startswith(alias) and len(alias) >= 8:
-                        continue
-                    if alias not in aliases:
-                        aliases.append(alias)
-                ipam = (net_data or {}).get("IPAMConfig") or {}
-                networks.append(
-                    {
-                        "name": net_name,
-                        "ipv4_address": str(ipam.get("IPv4Address") or ""),
-                        "aliases": aliases,
-                    }
-                )
+            aliases = []
+            for alias in (net_data or {}).get("Aliases") or []:
+                alias = str(alias)
+                if not alias or alias == container_name or alias == container_id:
+                    continue
+                if short_id and container_id.startswith(alias) and len(alias) >= 8:
+                    continue
+                if alias not in aliases:
+                    aliases.append(alias)
+            ipam = (net_data or {}).get("IPAMConfig") or {}
+            networks.append(
+                {
+                    "name": net_name,
+                    "ipv4_address": str(ipam.get("IPv4Address") or ""),
+                    "aliases": aliases,
+                }
+            )
 
-    if network_mode_raw and network_mode_raw not in ("", "default", "bridge", "host", "none") and not network_mode_raw.startswith("container:") and not networks:
+    if (
+        network_mode_raw
+        and network_mode_raw not in ("", "default", "bridge", "host", "none")
+        and not network_mode_raw.startswith("container:")
+        and not networks
+    ):
         network_mode = network_mode_raw
 
     ports: list[dict[str, Any]] = []
@@ -294,8 +302,19 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
                 }
             )
 
+    tmpfs_options_by_dest: dict[str, str] = {}
+    for destination, options in (host.get("Tmpfs") or {}).items():
+        dest = str(destination or "")
+        if not dest:
+            continue
+        tmpfs_options_by_dest[dest] = (
+            options if isinstance(options, str) else str(options or "")
+        )
+
     volumes: list[dict[str, Any]] = []
     for mount in data.get("Mounts") or []:
+        if not isinstance(mount, dict):
+            continue
         mtype = str(mount.get("Type") or "")
         destination = str(mount.get("Destination") or "")
         if mtype == "bind":
@@ -317,11 +336,27 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
                 }
             )
         elif mtype == "tmpfs":
-            volumes.append({"type": "tmpfs", "source": "", "target": destination, "read_only": False})
+            volumes.append(
+                {
+                    "type": "tmpfs",
+                    "source": "",
+                    "target": destination,
+                    "read_only": not bool(mount.get("RW", True)),
+                    "tmpfs_options": tmpfs_options_by_dest.get(destination, ""),
+                }
+            )
 
-    for destination in (host.get("Tmpfs") or {}):
+    for destination, options in tmpfs_options_by_dest.items():
         if not any(v["type"] == "tmpfs" and v["target"] == destination for v in volumes):
-            volumes.append({"type": "tmpfs", "source": "", "target": destination, "read_only": False})
+            volumes.append(
+                {
+                    "type": "tmpfs",
+                    "source": "",
+                    "target": destination,
+                    "read_only": False,
+                    "tmpfs_options": options,
+                }
+            )
 
     env = _env_list_to_dict(config.get("Env"))
     labels = {str(k): str(v) for k, v in (config.get("Labels") or {}).items()}
@@ -383,7 +418,7 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
     cpus: float | None = None
     nano_cpus = _int_or_none(host.get("NanoCpus"))
     if nano_cpus:
-        cpus = round(nano_cpus / 1_000_000_000, 2)
+        cpus = nano_cpus / 1_000_000_000
 
     cpu_shares = _int_or_none(host.get("CpuShares")) or None
     pids_limit = host.get("PidsLimit")
@@ -430,9 +465,9 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
         if not path:
             continue
         if target and target != path:
-            entry = f"{path}:{target}"
-            if perms:
-                entry += f":{perms}"
+            entry = f"{path}:{target}:{perms}" if perms else f"{path}:{target}"
+        elif perms:
+            entry = f"{path}:{path}:{perms}"
         else:
             entry = path
         devices.append(entry)
@@ -460,7 +495,7 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
         "ports": ports,
         "publish_all": bool(host.get("PublishAllPorts")),
         "volumes": volumes,
-        "network_mode": network_mode,
+        "network_mode": "" if networks else network_mode,
         "networks": networks,
         "dns": [str(x) for x in (host.get("Dns") or [])],
         "dns_search": [str(x) for x in (host.get("DnsSearch") or [])],

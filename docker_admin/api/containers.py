@@ -33,6 +33,7 @@ router = APIRouter(prefix="/api/containers", tags=["containers"])
 logger = logging.getLogger("dockpilot.containers")
 
 _container_locks: dict[str, threading.Lock] = {}
+_container_lock_refs: dict[str, int] = {}
 _container_locks_guard = threading.Lock()
 
 
@@ -47,16 +48,28 @@ def _container_lock(name: str):
         if lock is None:
             lock = threading.Lock()
             _container_locks[key] = lock
-    if not lock.acquire(blocking=False):
-        raise DockerError(
-            f"Já existe outra operação em andamento para o container '{key}'.",
-            status_code=409,
-            hint="Aguarde a operação atual terminar e tente novamente.",
-        )
+            _container_lock_refs[key] = 0
+        _container_lock_refs[key] = _container_lock_refs.get(key, 0) + 1
+    acquired = False
     try:
+        if not lock.acquire(blocking=False):
+            raise DockerError(
+                f"Já existe outra operação em andamento para o container '{key}'.",
+                status_code=409,
+                hint="Aguarde a operação atual terminar e tente novamente.",
+            )
+        acquired = True
         yield
     finally:
-        lock.release()
+        if acquired:
+            lock.release()
+        with _container_locks_guard:
+            refs = _container_lock_refs.get(key, 1) - 1
+            if refs <= 0:
+                _container_lock_refs.pop(key, None)
+                _container_locks.pop(key, None)
+            else:
+                _container_lock_refs[key] = refs
 
 _ACTION_LABELS = {
     "start": "iniciado",
@@ -381,7 +394,6 @@ def update_config(name: str, payload: ContainerConfigPayload) -> dict[str, Any]:
 
         if payload.apply:
             was_running = bool((current.get("State") or {}).get("Running"))
-            profiles.update_terminal(name, payload.terminal)
             docker.recreate_container(name, spec, was_running=was_running)
             profile = profiles.apply_spec(name, canonical, payload.terminal)
             if was_running:

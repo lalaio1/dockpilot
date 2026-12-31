@@ -127,9 +127,13 @@ export function openCleanupModal({ onDone = null, initialTargets = ["containers"
     `;
     bodyEl.querySelectorAll("[data-cleanup-target]").forEach((input) => {
       input.addEventListener("change", () => {
-        if (input.checked) selected.add(input.dataset.cleanupTarget);
-        else selected.delete(input.dataset.cleanupTarget);
+        const targetId = input.dataset.cleanupTarget;
+        if (input.checked) selected.add(targetId);
+        else selected.delete(targetId);
         render();
+        const nextInput = Array.from(bodyEl.querySelectorAll("[data-cleanup-target]"))
+          .find((el) => el.dataset.cleanupTarget === targetId);
+        nextInput?.focus({ preventScroll: true });
       });
     });
     const allImages = bodyEl.querySelector("#cleanup-all-images");
@@ -177,6 +181,34 @@ export function openCleanupModal({ onDone = null, initialTargets = ["containers"
       const payload = { targets: [...selected], all_images: allImages };
       const response = await api.system.cleanup(payload);
       if (modal.closed) return;
+      if (response && response.ok === false) {
+        running = false;
+        modal.setDismissible(true);
+        render();
+        const box = bodyEl.querySelector(".js-cleanup-alert");
+        const failures = (Array.isArray(response.results) ? response.results : [])
+          .filter((item) => item && item.ok === false);
+        const details = failures
+          .map((item) => {
+            const label = TARGETS.find((target) => target.id === item.target)?.label || item.target || "Recurso";
+            return `${label}: ${item.error || "falha ao limpar"}`;
+          })
+          .join(" · ");
+        const hints = failures
+          .map((item) => item.hint)
+          .filter(Boolean)
+          .join(" ");
+        showInlineAlert(
+          box,
+          response.message || "Não foi possível concluir toda a limpeza.",
+          "error",
+          [details, hints].filter(Boolean).join(" ")
+        );
+        toast(response.message || "Não foi possível concluir toda a limpeza.", "error", { hint: details });
+        updateRunButton();
+        onDone?.(response);
+        return;
+      }
       modal.close();
       toast(response.message || "Limpeza concluída.", "success");
       onDone?.(response);

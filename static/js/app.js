@@ -55,6 +55,8 @@ const routes = [
 let routeToken = 0;
 let currentHandle = null;
 let lastAutoRefresh = Date.now();
+let lastCommittedHash = null;
+let routeQueue = Promise.resolve();
 
 /** Aplica preferências visuais (cor de destaque) e normaliza valores. */
 function applySettings(settings = {}) {
@@ -253,8 +255,28 @@ async function showRouteError(error) {
   document.getElementById("route-retry")?.addEventListener("click", () => handleRoute());
 }
 
-async function handleRoute() {
+async function runRouteChange() {
+  const targetHash = window.location.hash || "#/";
+  if (currentHandle?.beforeLeave) {
+    let allowed = true;
+    try {
+      allowed = await currentHandle.beforeLeave();
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) {
+      const restore = lastCommittedHash || "#/";
+      if ((window.location.hash || "#/") !== restore) {
+        try {
+          window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${restore}`);
+        } catch { /* ignore */ }
+      }
+      return;
+    }
+  }
+
   const token = ++routeToken;
+  lastCommittedHash = targetHash;
   closeMenu();
   closeSidebar();
   if (currentHandle) {
@@ -332,6 +354,12 @@ async function handleRoute() {
     console.error("Erro ao carregar rota:", error);
     await showRouteError(error);
   }
+}
+
+function handleRoute() {
+  const run = () => runRouteChange();
+  routeQueue = routeQueue.then(run, run);
+  return routeQueue;
 }
 
 async function manualRefresh() {

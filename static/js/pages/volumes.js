@@ -17,6 +17,7 @@ import {
   showInlineAlert,
   hasOpenOverlay,
 } from "../ui.js";
+import { shouldConfirmDestructive } from "../state.js";
 import { formatDate, pluralize } from "../utils.js";
 import { openInspectModal } from "../components/inspect-modal.js";
 
@@ -235,15 +236,17 @@ export async function volumesPage(ctx) {
   }
 
   async function pruneVolumes(button) {
-    const ok = await confirmDialog({
-      title: "Limpar volumes sem uso",
-      subtitle: "docker volume prune",
-      iconName: "eraser",
-      tone: "danger",
-      confirmText: "Remover volumes sem uso",
-      messageHtml: "Remove <strong>permanentemente</strong> todos os volumes que não estão montados em nenhum container.<br><br>Volumes podem conter bancos de dados, uploads e configurações antigas. <strong>Esses dados não podem ser recuperados depois.</strong> Se tiver dúvida, verifique os volumes na lista antes.",
-    });
-    if (!ok) return;
+    if (shouldConfirmDestructive()) {
+      const ok = await confirmDialog({
+        title: "Limpar volumes sem uso",
+        subtitle: "docker volume prune",
+        iconName: "eraser",
+        tone: "danger",
+        confirmText: "Remover volumes sem uso",
+        messageHtml: "Remove <strong>permanentemente</strong> todos os volumes que não estão montados em nenhum container.<br><br>Volumes podem conter bancos de dados, uploads e configurações antigas. <strong>Esses dados não podem ser recuperados depois.</strong> Se tiver dúvida, verifique os volumes na lista antes.",
+      });
+      if (!ok) return;
+    }
     setButtonLoading(button, true);
     try {
       const res = await api.volumes.prune();
@@ -290,8 +293,10 @@ export async function volumesPage(ctx) {
     const alertBox = $m(".js-vol-alert");
     const submit = modal.foot.querySelector("#vol-submit");
     setTimeout(() => $m("#vol-name").focus(), 100);
+    let running = false;
 
     async function run() {
+      if (running) return;
       const labels = {};
       for (const line of $m("#vol-labels").value.split(/\r?\n/)) {
         const text = line.trim();
@@ -304,6 +309,7 @@ export async function volumesPage(ctx) {
         labels[text.slice(0, idx).trim()] = text.slice(idx + 1);
       }
       showInlineAlert(alertBox, "");
+      running = true;
       modal.setDismissible(false);
       setButtonLoading(submit, true, "Criando…");
       try {
@@ -319,10 +325,17 @@ export async function volumesPage(ctx) {
         modal.setDismissible(true);
         setButtonLoading(submit, false);
         showInlineAlert(alertBox, error?.message || "Falha ao criar o volume.", "error", error?.hint || "");
+      } finally {
+        running = false;
       }
     }
     submit.addEventListener("click", run);
-    $m("#vol-name").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); run(); } });
+    $m("#vol-name").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) run();
+      }
+    });
   }
 
   function openRemoveModal(vol) {

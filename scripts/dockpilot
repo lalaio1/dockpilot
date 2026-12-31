@@ -248,7 +248,20 @@ sync_deps() {
       printf 'dockpilot: Python >= 3.11 não encontrado para criar .venv.\n' >&2
       return 1
     fi
-    if ! "$PY_BIN" -m venv "$_sd_venv"; then
+    if [ -L "$_sd_venv" ] && [ ! -e "$_sd_venv" ]; then
+      printf 'dockpilot: removendo symlink quebrado em %s; recriando .venv...\n' "$_sd_venv" >&2
+      rm -f "$_sd_venv" 2>/dev/null || true
+    elif [ -e "$_sd_venv" ] && [ ! -d "$_sd_venv" ]; then
+      printf 'dockpilot: removendo arquivo inválido em %s; recriando .venv...\n' "$_sd_venv" >&2
+      rm -f "$_sd_venv" 2>/dev/null || true
+    fi
+    if [ -d "$_sd_venv" ]; then
+      printf 'dockpilot: recriando ambiente .venv incompleto em %s...\n' "$_sd_venv" >&2
+      if ! "$PY_BIN" -m venv --clear "$_sd_venv"; then
+        printf 'dockpilot: falha ao recriar .venv em %s (instale python3-venv?).\n' "$_sd_venv" >&2
+        return 1
+      fi
+    elif ! "$PY_BIN" -m venv "$_sd_venv"; then
       printf 'dockpilot: falha ao criar .venv em %s (instale python3-venv?).\n' "$_sd_venv" >&2
       return 1
     fi
@@ -272,7 +285,10 @@ sync_deps() {
 _valid_version() {
   _vv="${1:-}"
   case "$_vv" in
-    ''|*[!0-9.]*|.*|*.|*.*.*.*) return 1 ;;
+    ''|.*|*.|*[!0-9.]*) return 1 ;;
+    *.*.*.*) return 1 ;;
+    *.*.*) ;;
+    *) return 1 ;;
   esac
   _va=${_vv%%.*}
   _vrest=${_vv#*.}
@@ -437,15 +453,19 @@ maybe_auto_update() {
     return 0
   fi
   _mau_timeout=$(_git_timeout)
-  if ! run_git "$_mau_timeout" fetch --quiet --prune origin >/dev/null 2>&1; then
+  _mau_upstream=$(git -C "$DOCKPILOT_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+  _mau_remote="${_mau_upstream%%/*}"
+  if [ -z "$_mau_upstream" ] || [ -z "$_mau_remote" ] || [ "$_mau_remote" = "$_mau_upstream" ]; then
+    _mau_remote="origin"
+  fi
+  if ! run_git "$_mau_timeout" fetch --quiet --prune "$_mau_remote" >/dev/null 2>&1; then
     return 0
   fi
-  _mau_upstream=$(git -C "$DOCKPILOT_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
   if [ -z "$_mau_upstream" ]; then
     _mau_branch=$(git -C "$DOCKPILOT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
     if [ -n "$_mau_branch" ] \
-        && git -C "$DOCKPILOT_DIR" rev-parse --verify --quiet "refs/remotes/origin/$_mau_branch" >/dev/null 2>&1; then
-      _mau_upstream="origin/$_mau_branch"
+        && git -C "$DOCKPILOT_DIR" rev-parse --verify --quiet "refs/remotes/$_mau_remote/$_mau_branch" >/dev/null 2>&1; then
+      _mau_upstream="$_mau_remote/$_mau_branch"
     fi
   fi
   if [ -z "$_mau_upstream" ]; then
@@ -536,6 +556,12 @@ cmd_update() {
 # Comandos
 # ---------------------------------------------------------------------------
 cmd_start() {
+  for _cs_arg in "$@"; do
+    if [ "$_cs_arg" = "--stop" ]; then
+      cmd_stop
+      return
+    fi
+  done
   maybe_auto_update
   check_update_notification
   if ! ensure_python; then

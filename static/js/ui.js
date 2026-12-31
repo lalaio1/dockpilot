@@ -292,6 +292,10 @@ export function openModal(options = {}) {
   function onKeydown(event) {
     if (modalStack[modalStack.length - 1] !== modal) return;
     if (event.key === "Escape") {
+      const localTarget = event.target instanceof Element
+        ? event.target.closest("[data-modal-escape-local]")
+        : null;
+      if (localTarget && modal.el.contains(localTarget)) return;
       if (modal.dismissible) {
         event.preventDefault();
         event.stopPropagation();

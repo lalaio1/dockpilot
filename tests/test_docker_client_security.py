@@ -977,3 +977,149 @@ def test_create_volume_validates_fields_and_builds_args(monkeypatch):
         with pytest.raises(DockerError) as excinfo:
             client.create_volume(bad)
         assert excinfo.value.status_code == 400, bad
+
+
+def test_ping_rejects_invalid_json_shapes_and_missing_server(monkeypatch):
+    client = DockerClient(binary="docker")
+
+    for stdout in (
+        "isto-nao-e-json",
+        "[]",
+        '"texto"',
+        "123",
+        '{"Server": "invalido"}',
+        '{"Server": {"Version": "27.0"}, "Client": []}',
+    ):
+        monkeypatch.setattr(
+            client, "_run", lambda args, **kw: RunResult(0, stdout, "")
+        )
+        with pytest.raises(DockerError) as excinfo:
+            client.ping()
+        assert excinfo.value.status_code == 502, stdout
+        assert "Resposta inválida" in excinfo.value.message
+
+    monkeypatch.setattr(client, "_run", lambda args, **kw: RunResult(0, "{}", ""))
+    with pytest.raises(DockerError) as excinfo:
+        client.ping()
+    assert excinfo.value.status_code == 503
+
+    payload = {
+        "Client": {"Version": "27.0.1"},
+        "Server": {
+            "Version": "27.0.2",
+            "ApiVersion": "1.47",
+            "Os": "linux",
+            "Arch": "amd64",
+        },
+    }
+    monkeypatch.setattr(
+        client, "_run", lambda args, **kw: RunResult(0, json.dumps(payload), "")
+    )
+    assert client.ping() == {
+        "client_version": "27.0.1",
+        "server_version": "27.0.2",
+        "api_version": "1.47",
+        "os": "linux",
+        "arch": "amd64",
+    }
+
+
+@pytest.mark.parametrize("info_raw", ["[]", '"texto"', "123", "true", "null"])
+def test_overview_rejects_non_dict_info(monkeypatch, caplog, info_raw):
+    client = DockerClient(binary="docker")
+    monkeypatch.setattr(
+        client,
+        "ping",
+        lambda: {
+            "client_version": "27.0",
+            "server_version": "27.0",
+            "api_version": "1.47",
+            "os": "linux",
+            "arch": "amd64",
+        },
+    )
+    monkeypatch.setattr(
+        client, "_run", lambda args, **kw: RunResult(0, info_raw, "")
+    )
+    caplog.set_level(logging.WARNING, logger="dockpilot.docker")
+    result = client.overview()
+    assert result == {
+        "connected": False,
+        "error": "Resposta inesperada do Docker.",
+        "hint": "",
+    }
+    assert "Resposta inesperada" in caplog.text
+
+
+def test_inspect_container_and_image_reject_non_dict_entries(monkeypatch):
+    client = DockerClient(binary="docker")
+    for payload in ([123], ["texto"], [None], [[]]):
+        monkeypatch.setattr(
+            client,
+            "_run",
+            lambda args, **kw: RunResult(0, json.dumps(payload), ""),
+        )
+        with pytest.raises(DockerError) as excinfo:
+            client.inspect_container("app")
+        assert excinfo.value.status_code == 502
+        with pytest.raises(DockerError) as excinfo:
+            client.inspect_image("alpine")
+        assert excinfo.value.status_code == 502
+
+
+def test_list_images_handles_digest_only_and_partial_none_entries(monkeypatch):
+    client = DockerClient(binary="docker")
+    rows = [
+        {
+            "ID": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "Repository": "alpine",
+            "Tag": "3.20",
+            "Size": "7MB",
+        },
+        {
+            "ID": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "Repository": "repo-sem-tag",
+            "Tag": "<none>",
+            "Size": "1MB",
+        },
+        {
+            "ID": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "Repository": "<none>",
+            "Tag": "tag-solta",
+            "Size": "2MB",
+        },
+        {
+            "ID": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "Repository": "<none>",
+            "Tag": "<none>",
+            "Size": "3MB",
+        },
+    ]
+    stdout = "\n".join(json.dumps(row) for row in rows)
+    monkeypatch.setattr(client, "_run", lambda args, **kw: RunResult(0, stdout, ""))
+
+    items = client.list_images()
+    by_repo_tag = {
+        (item["repository"], item["tag"]): item for item in items
+    }
+
+    normal = by_repo_tag[("alpine", "3.20")]
+    assert normal["reference"] == "alpine:3.20"
+    assert normal["display_name"] == "alpine:3.20"
+    assert normal["dangling"] is False
+    assert normal["short_id"] == "a" * 12
+
+    no_tag = by_repo_tag[("repo-sem-tag", "<none>")]
+    assert no_tag["reference"] == rows[1]["ID"]
+    assert no_tag["display_name"] == "repo-sem-tag"
+    assert no_tag["dangling"] is False
+
+    no_repo = by_repo_tag[("<none>", "tag-solta")]
+    assert no_repo["reference"] == rows[2]["ID"]
+    assert no_repo["display_name"] == "tag-solta"
+    assert no_repo["dangling"] is False
+
+    dangling = by_repo_tag[("<none>", "<none>")]
+    assert dangling["reference"] == rows[3]["ID"]
+    assert dangling["display_name"] == "<sem tag>"
+    assert dangling["dangling"] is True

@@ -3,7 +3,7 @@
    ========================================================================== */
 
 import { api } from "../api.js";
-import { appState } from "../state.js";
+import { appState, shouldConfirmDestructive } from "../state.js";
 import { openTerminal } from "../terminal.js";
 import {
   openMenu,
@@ -125,6 +125,10 @@ export async function containersPage(ctx) {
   }
 
   function renderFilters() {
+    const active = document.activeElement;
+    const focusedFilter = active instanceof HTMLElement && filtersEl.contains(active) && active.dataset.filter
+      ? active.dataset.filter
+      : null;
     const c = counts();
     filtersEl.innerHTML = FILTERS.map((item) => `
       <button type="button" class="chip ${filter === item.id ? "active" : ""}" data-filter="${item.id}" aria-pressed="${filter === item.id}">
@@ -132,6 +136,11 @@ export async function containersPage(ctx) {
         <span class="chip-count">${c[item.id] ?? 0}</span>
       </button>
     `).join("");
+    if (focusedFilter) {
+      Array.from(filtersEl.querySelectorAll("[data-filter]"))
+        .find((el) => el.dataset.filter === focusedFilter)
+        ?.focus({ preventScroll: true });
+    }
   }
 
   function visibleContainers() {
@@ -254,7 +263,43 @@ export async function containersPage(ctx) {
     selectAll.disabled = rows.length === 0;
   }
 
+  function captureContentFocus() {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !contentEl.contains(active)) return null;
+    if (active.id) return { id: active.id };
+    if (active.dataset.selectName) return { selectName: active.dataset.selectName };
+    if (active.dataset.action && active.dataset.name) {
+      return {
+        action: active.dataset.action,
+        name: active.dataset.name,
+        next: active.dataset.next || "",
+      };
+    }
+    return null;
+  }
+
+  function restoreContentFocus(descriptor) {
+    if (!descriptor) return;
+    let target = null;
+    if (descriptor.id) {
+      const candidate = document.getElementById(descriptor.id);
+      target = candidate && contentEl.contains(candidate) ? candidate : null;
+    } else if (descriptor.selectName) {
+      target = Array.from(contentEl.querySelectorAll("[data-select-name]"))
+        .find((el) => el.dataset.selectName === descriptor.selectName) || null;
+    } else if (descriptor.action) {
+      target = Array.from(contentEl.querySelectorAll("[data-action][data-name]"))
+        .find((el) => el.dataset.action === descriptor.action
+          && el.dataset.name === descriptor.name
+          && (el.dataset.next || "") === descriptor.next) || null;
+    }
+    if (target && typeof target.focus === "function") {
+      try { target.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+  }
+
   function renderTable() {
+    const focusDescriptor = captureContentFocus();
     if (loadFailed) {
       contentEl.innerHTML = errorPanel(
         loadError?.message || "Falha ao listar os containers.",
@@ -313,6 +358,7 @@ export async function containersPage(ctx) {
     `;
     updateSelectAll();
     renderBulkBar(rows);
+    restoreContentFocus(focusDescriptor);
   }
 
   function renderAll() {
@@ -471,15 +517,17 @@ export async function containersPage(ctx) {
   }
 
   async function confirmKill(container) {
-    const ok = await confirmDialog({
-      title: "Matar container",
-      subtitle: container.name,
-      messageHtml: `Enviar <strong>SIGKILL</strong> para <strong>${escapeHtml(container.name)}</strong>? O processo será encerrado imediatamente, sem tempo para finalização limpa.`,
-      confirmText: "Matar agora",
-      tone: "danger",
-      iconName: "x-circle",
-    });
-    if (!ok) return;
+    if (shouldConfirmDestructive()) {
+      const ok = await confirmDialog({
+        title: "Matar container",
+        subtitle: container.name,
+        messageHtml: `Enviar <strong>SIGKILL</strong> para <strong>${escapeHtml(container.name)}</strong>? O processo será encerrado imediatamente, sem tempo para finalização limpa.`,
+        confirmText: "Matar agora",
+        tone: "danger",
+        iconName: "x-circle",
+      });
+      if (!ok) return;
+    }
     await performSimpleAction(container.name, "kill");
   }
 
@@ -495,7 +543,7 @@ export async function containersPage(ctx) {
     const names = [...selected];
     if (!names.length || !BULK_LABELS[action]) return;
     const label = BULK_LABELS[action];
-    if (action === "stop" || action === "restart") {
+    if ((action === "stop" || action === "restart") && shouldConfirmDestructive()) {
       const ok = await confirmDialog({
         title: action === "stop" ? "Parar containers selecionados" : "Reiniciar containers selecionados",
         subtitle: `${names.length} container(s)`,

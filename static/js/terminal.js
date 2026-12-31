@@ -64,11 +64,13 @@ export function openTerminal(name, options = {}) {
   let currentConfig = null;
   let frame = null;
   let closing = false;
+  const previouslyFocused = document.activeElement;
+  const shellInputId = `term-shell-${Date.now()}`;
 
   const overlay = document.createElement("div");
   overlay.className = "terminal-overlay";
   overlay.innerHTML = `
-    <div class="terminal-modal" role="dialog" aria-modal="true" aria-label="Terminal do container ${escapeHtml(name)}">
+    <div class="terminal-modal" role="dialog" aria-modal="true" aria-label="Terminal do container ${escapeHtml(name)}" tabindex="-1">
       <div class="terminal-head">
         <div class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></div>
         <div class="terminal-title">
@@ -105,8 +107,8 @@ export function openTerminal(name, options = {}) {
           <div class="terminal-panel-body">
             <div class="js-term-alert"></div>
             <div class="field">
-              <label for="term-shell-${Date.now()}">Shell</label>
-              <input class="input mono" data-term-field="shell" placeholder="Detectar automaticamente (bash → sh)" autocomplete="off" spellcheck="false">
+              <label for="${shellInputId}">Shell</label>
+              <input id="${shellInputId}" class="input mono" data-term-field="shell" placeholder="Detectar automaticamente (bash → sh)" autocomplete="off" spellcheck="false">
               <div class="hint">Caminho absoluto dentro do container. Deixe vazio para detectar automaticamente.</div>
             </div>
             <label class="switch">
@@ -300,6 +302,7 @@ export function openTerminal(name, options = {}) {
   }
 
   endedEl.addEventListener("click", async (event) => {
+    if (closed) return;
     const button = event.target.closest("[data-ended-action]");
     if (!button) return;
     const action = button.dataset.endedAction;
@@ -309,10 +312,13 @@ export function openTerminal(name, options = {}) {
       setButtonLoading(button, true, "Iniciando…");
       try {
         await api.containers.action(name, "start");
+        if (closed) return;
         if (typeof onChanged === "function") onChanged();
         await new Promise((resolve) => setTimeout(resolve, 450));
+        if (closed) return;
         await connect();
       } catch (error) {
+        if (closed) return;
         setButtonLoading(button, false);
         toastApiError(error);
       }
@@ -343,6 +349,7 @@ export function openTerminal(name, options = {}) {
   }
 
   async function connect({ clear = true } = {}) {
+    if (closed) return;
     closeSocket();
     hideEnded();
     setStatus("Conectando…", "amber");
@@ -353,6 +360,7 @@ export function openTerminal(name, options = {}) {
     }
     fit();
     await new Promise((resolve) => setTimeout(resolve, 30));
+    if (closed) return;
     fit();
 
     const cols = terminal.cols || 100;
@@ -361,6 +369,7 @@ export function openTerminal(name, options = {}) {
     try {
       ws = new WebSocket(api.containers.terminalWsUrl(name, cols, rows));
     } catch (error) {
+      if (closed) return;
       setStatus("Erro", "red");
       showEnded({
         badge: "Erro",
@@ -464,6 +473,7 @@ export function openTerminal(name, options = {}) {
       setButtonLoading(button, true);
       try {
         const data = await loadConfig();
+        if (closed) return;
         if (!data.running) {
           setStatus("Container parado", "red");
           handleClose({ code: 4409 });
@@ -471,10 +481,11 @@ export function openTerminal(name, options = {}) {
         }
         await connect();
       } catch (error) {
+        if (closed) return;
         setStatus("Erro", "red");
         showEnded({ badge: "Erro", badgeClass: "badge-red", message: error?.message || "Falha ao carregar o terminal.", actions: defaultEndedActions(false) });
       } finally {
-        setButtonLoading(button, false);
+        if (!closed) setButtonLoading(button, false);
       }
       return;
     }
@@ -490,6 +501,7 @@ export function openTerminal(name, options = {}) {
       setButtonLoading(button, true, "Salvando…");
       try {
         const response = await api.containers.saveTerminalConfig(name, payload);
+        if (closed) return;
         currentConfig = { ...currentConfig, ...response.terminal };
         fillPanel();
         if (typeof onChanged === "function") onChanged();
@@ -498,10 +510,11 @@ export function openTerminal(name, options = {}) {
           await connect();
         }
       } catch (error) {
+        if (closed) return;
         showInlineAlert(panelAlert, error?.message || "Não foi possível salvar.", "error", error?.hint || "");
         toastApiError(error);
       } finally {
-        setButtonLoading(button, false);
+        if (!closed) setButtonLoading(button, false);
       }
     }
   });
@@ -510,18 +523,44 @@ export function openTerminal(name, options = {}) {
     panelEl.classList.toggle("open", open);
     $('[data-term="toggle-panel"]').classList.toggle("active", open);
     setTimeout(() => {
+      if (closed) return;
       fit();
       if (open) fields.init_commands.focus({ preventScroll: true });
     }, 320);
   }
 
   function onKeydown(event) {
-    if (event.defaultPrevented) return;
-    if (event.key === "Escape" && !closing) {
+    if (event.defaultPrevented || closed) return;
+    if (event.key === "Escape") {
+      if (closing) return;
       const topModal = document.querySelector(".modal-overlay");
       if (topModal) return;
       closing = true;
       closeTerminal();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusables = Array.from(
+      overlay.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => !el.hidden && el.getClientRects().length > 0);
+    if (!focusables.length) {
+      event.preventDefault();
+      overlay.querySelector(".terminal-modal")?.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !overlay.contains(active)) {
+        event.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (active === last || !overlay.contains(active)) {
+      event.preventDefault();
+      first.focus({ preventScroll: true });
     }
   }
   document.addEventListener("keydown", onKeydown);
@@ -537,6 +576,9 @@ export function openTerminal(name, options = {}) {
     overlay.remove();
     unlockScroll();
     if (typeof onChanged === "function") onChanged();
+    if (previouslyFocused && typeof previouslyFocused.focus === "function" && document.contains(previouslyFocused)) {
+      try { previouslyFocused.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -557,6 +599,7 @@ export function openTerminal(name, options = {}) {
       }
       await connect();
     } catch (error) {
+      if (closed) return;
       setStatus("Erro", "red");
       const message = error?.message || "Não foi possível carregar a configuração do terminal.";
       showEnded({ badge: "Erro", badgeClass: "badge-red", message, actions: defaultEndedActions(false) });

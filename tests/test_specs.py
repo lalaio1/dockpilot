@@ -1,3 +1,5 @@
+import pytest
+
 from docker_admin.models import ContainerSpec
 from docker_admin.specs import (
     build_create_args,
@@ -175,3 +177,178 @@ def test_spec_from_inspect_host_network_clears_hostname():
     spec = spec_from_inspect(inspect)
     assert spec.network_mode == "host"
     assert spec.hostname == ""
+
+
+def test_build_create_args_tmpfs_options_and_cpu_precision():
+    spec = ContainerSpec(
+        image="alpine",
+        cpus=1 / 3,
+        volumes=[
+            {
+                "type": "tmpfs",
+                "target": "/tmp",
+                "read_only": True,
+                "tmpfs_options": "size=64m,nosuid",
+            },
+            {"type": "tmpfs", "target": "/run", "tmpfs_options": "mode=1777"},
+            {"type": "tmpfs", "target": "/cache", "read_only": True},
+            {"type": "tmpfs", "target": "/scratch"},
+        ],
+    )
+    args = build_create_args(spec)
+    tmpfs_values = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--tmpfs"]
+    assert tmpfs_values == [
+        "/tmp:ro,size=64m,nosuid",
+        "/run:mode=1777",
+        "/cache:ro",
+        "/scratch",
+    ]
+    assert args[args.index("--cpus") + 1] == "0.333333333333333"
+
+
+@pytest.mark.parametrize("mode", ["", "default", "bridge"])
+def test_spec_from_inspect_default_and_bridge_keep_custom_networks(mode):
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine", "Cmd": ["sh"]},
+        "HostConfig": {"NetworkMode": mode},
+        "NetworkSettings": {
+            "Networks": {
+                "bridge": {"Aliases": ["ignored"]},
+                "host": {"Aliases": ["ignored"]},
+                "none": {},
+                "container:abc": {},
+                "minha-rede": {
+                    "IPAMConfig": {"IPv4Address": "172.30.0.9"},
+                    "Aliases": ["app", "abcdef1234567890", "abcdef123456", "web", "web"],
+                },
+            }
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.network_mode == ""
+    assert [network.name for network in spec.networks] == ["minha-rede"]
+    assert spec.networks[0].ipv4_address == "172.30.0.9"
+    assert spec.networks[0].aliases == ["app", "web"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("host", "host"), ("none", "none"), ("container:abc", "container:abc")],
+)
+def test_spec_from_inspect_special_modes_do_not_attach_networks(mode, expected):
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {"NetworkMode": mode},
+        "NetworkSettings": {
+            "Networks": {
+                "minha-rede": {
+                    "IPAMConfig": {"IPv4Address": "172.30.0.9"},
+                    "Aliases": ["app"],
+                }
+            }
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.network_mode == expected
+    assert spec.networks == []
+
+
+def test_spec_from_inspect_preserves_tmpfs_readonly_and_options():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "NetworkMode": "",
+            "Tmpfs": {"/cache": "size=32m", "/run": "mode=1777", "/empty": ""},
+        },
+        "Mounts": [
+            {"Type": "tmpfs", "Destination": "/cache", "RW": False},
+            {"Type": "tmpfs", "Destination": "/data", "RW": True},
+        ],
+    }
+    spec = spec_from_inspect(inspect)
+    by_target = {volume.target: volume for volume in spec.volumes}
+    assert set(by_target) == {"/cache", "/data", "/run", "/empty"}
+    assert by_target["/cache"].source == ""
+    assert by_target["/cache"].read_only is True
+    assert by_target["/cache"].tmpfs_options == "size=32m"
+    assert by_target["/data"].read_only is False
+    assert by_target["/data"].tmpfs_options == ""
+    assert by_target["/run"].read_only is False
+    assert by_target["/run"].tmpfs_options == "mode=1777"
+    assert by_target["/empty"].tmpfs_options == ""
+
+    args = build_create_args(spec)
+    tmpfs_values = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--tmpfs"]
+    assert "/cache:ro,size=32m" in tmpfs_values
+    assert "/run:mode=1777" in tmpfs_values
+    assert "/data" in tmpfs_values
+    assert "/empty" in tmpfs_values
+
+
+def test_spec_from_inspect_normalizes_device_permissions():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "NetworkMode": "",
+            "Devices": [
+                {
+                    "PathOnHost": "/dev/sda",
+                    "PathInContainer": "/dev/sda",
+                    "CgroupPermissions": "rwm",
+                },
+                {
+                    "PathOnHost": "/dev/sdb",
+                    "PathInContainer": "",
+                    "CgroupPermissions": "r",
+                },
+                {
+                    "PathOnHost": "/dev/sdc",
+                    "PathInContainer": "/dev/x",
+                    "CgroupPermissions": "rw",
+                },
+                {
+                    "PathOnHost": "/dev/sdd",
+                    "PathInContainer": "/dev/y",
+                    "CgroupPermissions": "",
+                },
+                {
+                    "PathOnHost": "/dev/sde",
+                    "PathInContainer": "/dev/sde",
+                    "CgroupPermissions": "",
+                },
+            ],
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.devices == [
+        "/dev/sda:/dev/sda:rwm",
+        "/dev/sdb:/dev/sdb:r",
+        "/dev/sdc:/dev/x:rw",
+        "/dev/sdd:/dev/y",
+        "/dev/sde",
+    ]
+    args = build_create_args(spec)
+    device_values = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--device"]
+    assert device_values == spec.devices
+
+
+def test_spec_from_inspect_cpu_precision_and_builder_format():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {"NetworkMode": "", "NanoCpus": 333_333_333},
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.cpus == 0.333333333
+    args = build_create_args(spec)
+    assert args[args.index("--cpus") + 1] == "0.333333333"
+
+    inspect["HostConfig"]["NanoCpus"] = 1_500_000_000
+    spec = spec_from_inspect(inspect)
+    assert spec.cpus == 1.5
+    args = build_create_args(spec)
+    assert args[args.index("--cpus") + 1] == "1.5"

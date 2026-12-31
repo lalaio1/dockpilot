@@ -35,7 +35,8 @@ jobs:
 
       - name: Check shell syntax
         run: |
-          bash -n install.sh scripts/dockpilot
+          bash -n install.sh
+          bash -n scripts/dockpilot
           sh -n scripts/dockpilot
 
       - name: Run tests

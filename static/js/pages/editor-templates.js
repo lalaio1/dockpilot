@@ -19,7 +19,7 @@ export const TABS = [
 ];
 
 export const EMPTY_PORT = () => ({ host_ip: "", host_port: "", container_port: "", protocol: "tcp" });
-export const EMPTY_VOLUME = () => ({ type: "volume", source: "", target: "", read_only: false });
+export const EMPTY_VOLUME = () => ({ type: "volume", source: "", target: "", read_only: false, tmpfs_options: "" });
 export const EMPTY_NETWORK = () => ({ name: "", ipv4_address: "", aliases: [] });
 export const EMPTY_ULIMIT = () => ({ name: "nofile", soft: 1024, hard: 4096 });
 
@@ -32,7 +32,7 @@ export const REPEATER_EMPTY = {
 
 export const REPEATER_HEAD = {
   ports: "<span>IP do host</span><span>Porta do host</span><span>Porta do container</span><span>Protocolo</span><span></span>",
-  volumes: "<span>Tipo</span><span>Origem</span><span>Destino no container</span><span style=\"text-align:center\">Som. leitura</span><span></span>",
+  volumes: "<span>Tipo</span><span>Origem / opções tmpfs</span><span>Destino no container</span><span style=\"text-align:center\">Som. leitura</span><span></span>",
   networks: "<span>Rede</span><span>IP fixo</span><span>Aliases (vírgula)</span><span></span>",
   ulimits: "<span>Limite</span><span>Soft</span><span>Hard</span><span></span>",
 };
@@ -272,7 +272,7 @@ export function paneVolumes(state) {
   <section class="form-section">
     ${sectionHead("hard-drive", "Volumes e montagens", "Persista dados entre recriações usando volumes nomeados, binds do host ou montagens <code>tmpfs</code> em memória.")}
     ${repeaterBlock("volumes", "Adicionar volume")}
-    <div class="hint mt-12">Volume nomeado com origem vazia é criado automaticamente pelo Docker como volume anônimo. Bind mounts exigem um caminho absoluto no host (ex.: <code>/home/user/dados</code>).</div>
+    <div class="hint mt-12">Volume nomeado com origem vazia é criado automaticamente pelo Docker como volume anônimo. Bind mounts exigem um caminho absoluto no host (ex.: <code>/home/user/dados</code>). Em <code>tmpfs</code>, informe opções separadas por vírgula na coluna de origem (ex.: <code>size=64m,noexec</code>).</div>
   </section>`;
 }
 
@@ -542,14 +542,17 @@ export function repeaterRowHtml(name, item, i) {
   if (name === "volumes") {
     const type = item.type || "volume";
     const isTmpfs = type === "tmpfs";
+    const sourceField = isTmpfs ? "tmpfs_options" : "source";
+    const sourceValue = isTmpfs ? (item.tmpfs_options || "") : (item.source || "");
+    const sourcePlaceholder = isTmpfs ? "opções (ex.: size=64m,noexec)" : "origem (host ou volume)";
     return `
       <div class="repeater-row cols-volume" data-rep="volumes" data-index="${i}">
         <select class="select" data-rep-field="type">
           ${[["volume", "Volume nomeado"], ["bind", "Bind (host)"], ["tmpfs", "tmpfs"]].map(([v, label]) => `<option value="${v}"${type === v ? " selected" : ""}>${label}</option>`).join("")}
         </select>
-        <input class="input mono" data-rep-field="source" value="${esc(isTmpfs ? "" : item.source)}" placeholder="${isTmpfs ? "não se aplica" : "origem (host ou volume)"}" list="volumes-datalist" autocomplete="off" spellcheck="false"${isTmpfs ? " disabled" : ""}>
+        <input class="input mono" data-rep-field="${sourceField}" value="${esc(sourceValue)}" placeholder="${sourcePlaceholder}"${isTmpfs ? "" : ' list="volumes-datalist"'} autocomplete="off" spellcheck="false">
         <input class="input mono" data-rep-field="target" value="${esc(item.target)}" placeholder="/caminho/no/container" autocomplete="off" spellcheck="false">
-        <label class="check-inline ro-cell" title="Montar somente leitura"><input type="checkbox" data-rep-field="read_only"${item.read_only && !isTmpfs ? " checked" : ""}${isTmpfs ? " disabled" : ""}> RO</label>
+        <label class="check-inline ro-cell" title="Montar somente leitura"><input type="checkbox" data-rep-field="read_only"${item.read_only ? " checked" : ""}> RO</label>
         ${remove}
       </div>`;
   }
@@ -646,7 +649,20 @@ export function previewTokens(state) {
     flag("-p", `${host}${p.container_port}/${p.protocol || "tcp"}`);
   }
   for (const v of s.volumes || []) {
-    if (v.type === "tmpfs") { flag("--tmpfs", v.target); continue; }
+    if (v.type === "tmpfs") {
+      let readOnly = Boolean(v.read_only);
+      const options = [];
+      for (const rawToken of String(v.tmpfs_options || "").split(",")) {
+        const token = rawToken.trim();
+        if (!token) continue;
+        if (token === "ro") readOnly = true;
+        else if (token === "rw") readOnly = false;
+        else options.push(token);
+      }
+      if (readOnly) options.unshift("ro");
+      flag("--tmpfs", options.length ? `${v.target}:${options.join(",")}` : v.target);
+      continue;
+    }
     const source = v.source ? `${v.source}:` : "";
     flag("-v", `${source}${v.target}${v.read_only ? ":ro" : ""}`);
   }

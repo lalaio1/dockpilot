@@ -67,10 +67,10 @@ jobs:
           initial="$(python -c 'import json; print("true" if json.load(open("release-info.json")).get("initial") else "false")')"
           bump="$(python -c 'import json; print(json.load(open("release-info.json")).get("bump") or "none")')"
 
-          existing_tag=""
+          existing_tag="$(python -c 'import json; print(json.load(open("release-info.json")).get("existing_tag") or "")')"
           if [ "$changed" = "true" ] && [ -n "$tag" ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; then
             echo "Tag $tag já existe; nada a publicar."
-            existing_tag="$tag"
+            existing_tag="${existing_tag:-$tag}"
             changed="false"
           fi
           if [ -z "$existing_tag" ] && [ "$changed" != "true" ]; then

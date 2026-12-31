@@ -29,7 +29,7 @@ _VERSION_RE = re.compile(
 
 _cache: dict[str, dict[str, Any]] = {}
 _cache_lock = threading.Lock()
-_cache_generation = 0
+_cache_generations: dict[str, int] = {}
 _key_locks: dict[str, threading.Lock] = {}
 _key_locks_guard = threading.Lock()
 
@@ -202,7 +202,6 @@ def get_update_status(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Consulta a release mais recente com cache em memória e degradação graciosa."""
-    global _cache_generation
     current = str(current_version or config.APP_VERSION)
     repo = update_repo()
     payload = _base_payload(repo, current)
@@ -217,7 +216,7 @@ def get_update_status(
     cache_key = f"{repo}|{current}"
 
     with _cache_lock:
-        seen_generation = _cache_generation
+        seen_generation = _cache_generations.get(cache_key, 0)
     key_lock = _key_lock(cache_key)
     # Serializa apenas chamadas para a mesma chave, sem segurar o lock global
     # durante a consulta de rede (evita bloquear outras versões/repositórios).
@@ -229,10 +228,10 @@ def get_update_status(
                     result = dict(cached["payload"])
                     result["cached"] = True
                     return result
-                if _cache_generation > seen_generation:
+                if _cache_generations.get(cache_key, 0) > seen_generation:
                     # Outra chamada forçada simultânea já atualizou o cache
-                    # depois que esta requisição começou: reaproveita o
-                    # resultado fresco em vez de repetir a consulta de rede.
+                    # desta chave depois que esta requisição começou:
+                    # reaproveita o resultado fresco sem repetir a rede.
                     result = dict(cached["payload"])
                     result["cached"] = False
                     return result
@@ -269,7 +268,7 @@ def get_update_status(
             expires_at = current_time + ERROR_TTL_SECONDS
 
         with _cache_lock:
-            _cache_generation += 1
+            _cache_generations[cache_key] = _cache_generations.get(cache_key, 0) + 1
             _cache[cache_key] = {"payload": dict(payload), "expires_at": expires_at}
         return dict(payload)
 
@@ -285,7 +284,6 @@ def _key_lock(cache_key: str) -> threading.Lock:
 
 def clear_update_cache() -> None:
     """Limpa o cache em memória (útil em testes e em verificações forçadas)."""
-    global _cache_generation
     with _cache_lock:
         _cache.clear()
-        _cache_generation = 0
+        _cache_generations.clear()

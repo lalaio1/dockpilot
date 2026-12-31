@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
@@ -14,6 +15,7 @@ from ..monitoring import enrich_stats
 from ..runtime import docker, profiles, settings_store
 
 router = APIRouter(prefix="/api/system", tags=["sistema"])
+logger = logging.getLogger("dockpilot.system")
 
 
 def _now_iso() -> str:
@@ -168,31 +170,65 @@ _CLEANUP_LABELS = {
 @router.post("/cleanup")
 def cleanup(payload: CleanupPayload) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
+    failed: list[str] = []
+    succeeded = 0
     for target in payload.targets:
-        if target == "containers":
-            output = docker.prune_containers()
-            label = _CLEANUP_LABELS["containers"]
-        elif target == "images":
-            output = docker.prune_images(all_images=payload.all_images)
+        if target == "images":
             label = (
                 "Imagens sem uso (incluindo com tag) removidas."
                 if payload.all_images
                 else _CLEANUP_LABELS["images"]
             )
-        elif target == "volumes":
-            output = docker.prune_volumes()
-            label = _CLEANUP_LABELS["volumes"]
-        elif target == "networks":
-            output = docker.prune_networks()
-            label = _CLEANUP_LABELS["networks"]
         else:
-            output = docker.prune_build_cache()
-            label = _CLEANUP_LABELS["builder"]
+            label = _CLEANUP_LABELS[target]
+        try:
+            if target == "containers":
+                output = docker.prune_containers()
+            elif target == "images":
+                output = docker.prune_images(all_images=payload.all_images)
+            elif target == "volumes":
+                output = docker.prune_volumes()
+            elif target == "networks":
+                output = docker.prune_networks()
+            else:
+                output = docker.prune_build_cache()
+        except DockerError as exc:
+            failed.append(target)
+            logger.warning(
+                "Falha ao limpar %s: %s", target, exc.message
+            )
+            results.append(
+                {
+                    "target": target,
+                    "label": label,
+                    "output": None,
+                    "ok": False,
+                    "error": exc.message,
+                    "hint": exc.hint,
+                    "status_code": exc.status_code,
+                }
+            )
+            continue
+        succeeded += 1
         results.append({"target": target, "label": label, "output": output, "ok": True})
-    done = ", ".join(r["target"] for r in results)
+
+    if not failed:
+        done = ", ".join(r["target"] for r in results)
+        return {
+            "ok": True,
+            "message": f"Limpeza concluída ({done}).",
+            "results": results,
+        }
+    if succeeded == 0:
+        message = f"Não foi possível concluir a limpeza ({', '.join(failed)})."
+    else:
+        message = (
+            f"Limpeza concluída parcialmente: {succeeded} de {len(results)} tipo(s). "
+            f"Falha em: {', '.join(failed)}."
+        )
     return {
-        "ok": True,
-        "message": f"Limpeza concluída ({done}).",
+        "ok": False,
+        "message": message,
         "results": results,
     }
 

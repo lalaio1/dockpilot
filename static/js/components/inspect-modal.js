@@ -38,8 +38,10 @@ export function openInspectModal({ title, subtitle = "", data, iconName = "brace
     revealBtn.innerHTML = `${icon(next ? "eye-off" : "eye", 14)} ${next ? "Ocultar valores" : "Revelar valores"}`;
     if (outputEl) outputEl.textContent = next ? rawJson : maskedJson;
   });
-  modal.body.querySelector("#inspect-copy")?.addEventListener("click", () => {
-    copyWithToast(rawJson, "JSON copiado.");
+  const copyBtn = modal.body.querySelector("#inspect-copy");
+  if (copyBtn) copyBtn.title = "Copia o JSON exibido (valores mascarados salvo se revelados)";
+  copyBtn?.addEventListener("click", () => {
+    copyWithToast(outputEl?.textContent || maskedJson, "JSON copiado.");
   });
   return modal;
 }

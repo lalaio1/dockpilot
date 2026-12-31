@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 .venv*/
+.tools/
 
 # Runtime data (credenciais, auditoria, uploads etc.)
 data/

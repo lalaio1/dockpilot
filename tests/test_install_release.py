@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -200,7 +201,7 @@ def test_no_secrets_in_owned_files():
 
 def test_gitignore_runtime_entries():
     text = GITIGNORE.read_text(encoding="utf-8")
-    for entry in ("__pycache__/", "data/", ".pytest_cache/", ".venv/", "*.pyc"):
+    for entry in ("__pycache__/", "data/", ".pytest_cache/", ".venv/", "*.pyc", ".tools/"):
         assert entry in text
     assert ".auto-update" in text and ".update-check" in text
 
@@ -538,7 +539,8 @@ def test_ci_workflow():
         )
         assert "--require-hashes" in runs
         assert "pytest -q --disable-warnings" in runs
-        assert "bash -n install.sh scripts/dockpilot" in runs
+        assert "bash -n install.sh" in runs
+        assert "bash -n scripts/dockpilot" in runs
     assert not re.search(r"gh[pousr]_[A-Za-z0-9]{20,}", text)
 
 
@@ -863,7 +865,9 @@ def test_install_fingerprint_sha256_and_skip_reinstall(tmp_path):
     assert fingerprint_file.read_text(encoding="utf-8").strip() == expected
 
 
-def _make_remote_and_work(tmp_path: Path, *, fake_python: str) -> tuple[Path, Path]:
+def _make_remote_and_work(
+    tmp_path: Path, *, fake_python: str, remote_name: str = "origin"
+) -> tuple[Path, Path]:
     origin = tmp_path / "origin.git"
     result = _run(["git", "init", "--bare", "-q", str(origin)], cwd=tmp_path)
     assert result.returncode == 0, result.stderr
@@ -883,8 +887,8 @@ def _make_remote_and_work(tmp_path: Path, *, fake_python: str) -> tuple[Path, Pa
             "scripts/dockpilot": WRAPPER.read_text(encoding="utf-8"),
         },
     )
-    _git(work, "remote", "add", "origin", str(origin))
-    _git(work, "push", "-q", "-u", "origin", "main")
+    _git(work, "remote", "add", remote_name, str(origin))
+    _git(work, "push", "-q", "-u", remote_name, "main")
     venv_bin = work / ".venv" / "bin"
     venv_bin.mkdir(parents=True)
     venv_py = venv_bin / "python"
@@ -1065,3 +1069,366 @@ def test_wrapper_update_notification_cache_and_fetch(tmp_path):
     assert len(calls) == 3
     assert "api.github.com/repos/lalaio1/dockpilot/releases/latest" in calls[-1]
     assert "evil" not in calls[-1]
+
+
+# ---------------------------------------------------------------------------
+# Regressões: existing_tag, HOME/venv no instalador e reparo no wrapper
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(shutil.which("git") is None, reason="git não disponível")
+def test_bump_reports_existing_tag_in_json_and_text(tmp_path):
+    _init_git_repo(tmp_path)
+    _commit(tmp_path, "feat: inicial", {"VERSION": "1.2.0\n", "app.txt": "x\n"})
+    _git(tmp_path, "tag", "v1.2.0")
+    _commit(tmp_path, "feat: próximo", {"app.txt": "y\n"})
+    branch = _git(tmp_path, "branch", "--show-current")
+    _git(tmp_path, "checkout", "-q", "-b", "outra")
+    _commit(tmp_path, "feat: tag inalcançável", {"outra.txt": "z\n"})
+    _git(tmp_path, "tag", "v1.3.0")
+    _git(tmp_path, "checkout", "-q", branch)
+
+    result = _run_bump(["--dry-run", "--json"], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    info = json.loads(result.stdout)
+    assert info["changed"] is False
+    assert info["bump"] == "none"
+    assert info["next_version"] is None
+    assert info["tag"] is None
+    assert info["existing_tag"] == "v1.3.0"
+    assert "tag v1.3.0 já existe" in info["skipped_reason"]
+
+    result = _run_bump(["--dry-run"], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert "existing_tag=v1.3.0" in lines
+    assert "changed=false" in lines
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git não disponível")
+def test_bump_initial_release_existing_tag_field_and_collision(tmp_path):
+    _init_git_repo(tmp_path)
+    _commit(tmp_path, "feat: inicial", {"VERSION": "1.2.0\n", "app.txt": "x\n"})
+
+    result = _run_bump(["--initial-release", "--dry-run", "--json"], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    info = json.loads(result.stdout)
+    assert info["changed"] is True
+    assert info["initial"] is True
+    assert info["tag"] == "v1.2.0"
+    assert info["existing_tag"] is None
+
+    result = _run_bump(["--initial-release", "--dry-run"], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "existing_tag=" in result.stdout.splitlines()
+
+    branch = _git(tmp_path, "branch", "--show-current")
+    _git(tmp_path, "checkout", "-q", "-b", "outra")
+    _commit(tmp_path, "chore: tag fora do branch", {"outra.txt": "y\n"})
+    _git(tmp_path, "tag", "v1.2.0")
+    _git(tmp_path, "checkout", "-q", branch)
+
+    result = _run_bump(["--initial-release", "--dry-run", "--json"], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    info = json.loads(result.stdout)
+    assert info["changed"] is False
+    assert info["initial"] is False
+    assert info["next_version"] is None
+    assert info["tag"] is None
+    assert info["existing_tag"] == "v1.2.0"
+    assert info["bump"] == "none"
+    assert "tag v1.2.0 já existe" in info["skipped_reason"]
+
+    result = _run_bump(["--initial-release", "--dry-run"], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert "existing_tag=v1.2.0" in lines
+    assert "changed=false" in lines
+
+
+def test_auto_release_workflow_uses_existing_tag_and_rerun_fallback():
+    text = RELEASE_YML.read_text(encoding="utf-8")
+    for needle in (
+        'existing_tag="$(python -c \'import json; print(json.load(open("release-info.json")).get("existing_tag") or "")\')"',
+        'existing_tag="${existing_tag:-$tag}"',
+        '_head_tag="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"',
+        'case "$_head_tag" in',
+        "steps.version.outputs.existing_tag != ''",
+        'if [ -n "$EXISTING_TAG" ]; then',
+        'tag="$EXISTING_TAG"',
+        'echo "existing_tag=$existing_tag"',
+        '} >> "$GITHUB_OUTPUT"',
+    ):
+        assert needle in text, f"conteúdo ausente no auto-release.yml: {needle}"
+
+
+def _make_venv_bootstrapping_python(tmp_path: Path, *, log: Path | None = None) -> Path:
+    wrapper = tmp_path / "python-venv-bootstrap"
+    log_line = f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n" if log else ""
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"REAL_PY={shlex.quote(sys.executable)}\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        f"{log_line}"
+        '  for _arg in "$@"; do _target="$_arg"; done\n'
+        '  rm -rf "$_target"\n'
+        '  mkdir -p "$_target/bin"\n'
+        '  cat > "$_target/bin/python" <<\'PY\'\n'
+        "#!/bin/sh\n"
+        "exit 0\n"
+        "PY\n"
+        '  chmod 755 "$_target/bin/python"\n'
+        '  "$REAL_PY" - "$_target/../requirements.txt" "$_target/.requirements.sha256" <<\'PY\'\n'
+        "import hashlib, sys\n"
+        "from pathlib import Path\n"
+        "digest = hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest()\n"
+        'Path(sys.argv[2]).write_text(digest + "\\n", encoding="utf-8")\n'
+        "PY\n"
+        "  exit 0\n"
+        "fi\n"
+        'exec "$REAL_PY" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def _make_fake_python_for_wrapper(tmp_path: Path, venv_log: Path, pip_log: Path) -> Path:
+    wrapper = tmp_path / "wrapper-python"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"REAL_PY={shlex.quote(sys.executable)}\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        f"  printf '%s\\n' \"$*\" >> {shlex.quote(str(venv_log))}\n"
+        '  for _arg in "$@"; do _target="$_arg"; done\n'
+        '  rm -rf "$_target"\n'
+        '  mkdir -p "$_target/bin"\n'
+        '  cat > "$_target/bin/python" <<\'PY\'\n'
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(pip_log))}\n"
+        "exit 0\n"
+        "PY\n"
+        '  chmod 755 "$_target/bin/python"\n'
+        "  exit 0\n"
+        "fi\n"
+        'exec "$REAL_PY" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def test_install_without_home_absolute_dir_no_path_and_clear_error(tmp_path):
+    install_dir = _make_fake_install(tmp_path)
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    fake_getent = fake_bin / "getent"
+    fake_getent.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_getent.chmod(0o755)
+    env = _clean_env(
+        PYTHON=sys.executable,
+        PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+    )
+    env.pop("HOME", None)
+
+    result = _run(
+        [
+            "bash", str(INSTALL_SH), "--yes", "--no-path", "--no-auto-update",
+            "--dir", str(install_dir),
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "DockPilot instalado com sucesso!" in result.stdout
+
+    standalone = tmp_path / "install-standalone.sh"
+    shutil.copy2(INSTALL_SH, standalone)
+    result = _run(
+        ["bash", str(standalone), "--yes", "--no-path", "--no-auto-update"],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert result.returncode != 0
+    assert "HOME não está definido" in result.stderr
+    assert "--dir" in result.stderr
+
+
+@pytest.mark.parametrize("kind", ["broken-symlink", "regular-file", "incomplete-dir"])
+def test_install_repairs_invalid_venv(tmp_path, kind):
+    install_dir = _make_fake_install(tmp_path)
+    venv_dir = install_dir / ".venv"
+    if kind == "broken-symlink":
+        shutil.rmtree(venv_dir)
+        os.symlink(tmp_path / "venv-inexistente", venv_dir)
+    elif kind == "regular-file":
+        shutil.rmtree(venv_dir)
+        venv_dir.write_text("não é diretório", encoding="utf-8")
+    else:
+        shutil.rmtree(venv_dir)
+        venv_dir.mkdir()
+        (venv_dir / "parcial.txt").write_text("x\n", encoding="utf-8")
+
+    venv_log = tmp_path / "venv.log"
+    wrapper = _make_venv_bootstrapping_python(tmp_path, log=venv_log)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env(
+        HOME=str(home),
+        PYTHON=str(wrapper),
+        PATH="/usr/bin:/bin",
+    )
+    result = _run(
+        [
+            "bash", str(INSTALL_SH), "--yes", "--no-path", "--no-auto-update",
+            "--dir", str(install_dir),
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (venv_dir / "bin" / "python").is_file()
+    assert (venv_dir / ".requirements.sha256").is_file()
+    calls = venv_log.read_text(encoding="utf-8")
+    if kind == "broken-symlink":
+        assert "--clear" not in calls
+        assert "Removendo symlink quebrado" in result.stdout
+    elif kind == "regular-file":
+        assert "--clear" not in calls
+        assert "Removendo arquivo inválido" in result.stdout
+    else:
+        assert "--clear" in calls
+        assert "Recriando ambiente virtual incompleto" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git não disponível")
+@pytest.mark.parametrize("kind", ["broken-symlink", "regular-file", "incomplete-dir"])
+def test_wrapper_sync_deps_repairs_invalid_venv_after_update(tmp_path, kind):
+    origin, work = _make_remote_and_work(tmp_path, fake_python="#!/bin/sh\nexit 0\n")
+    other = _clone_other(tmp_path, origin)
+    _commit(
+        other,
+        "fix: atualiza dependências",
+        {"requirements.txt": "fastapi==0.2\n", "VERSION": "1.3.0\n"},
+    )
+    _git(other, "push", "-q", "origin", "main")
+
+    venv_dir = work / ".venv"
+    if kind == "broken-symlink":
+        shutil.rmtree(venv_dir)
+        os.symlink(tmp_path / "venv-inexistente", venv_dir)
+    elif kind == "regular-file":
+        shutil.rmtree(venv_dir)
+        venv_dir.write_text("não é diretório", encoding="utf-8")
+    else:
+        shutil.rmtree(venv_dir)
+        venv_dir.mkdir()
+
+    venv_log = tmp_path / "venv.log"
+    pip_log = tmp_path / "pip.log"
+    python_wrapper = _make_fake_python_for_wrapper(tmp_path, venv_log, pip_log)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env(
+        DOCKPILOT_DIR=str(work),
+        DOCKPILOT_PYTHON=str(python_wrapper),
+        DOCKPILOT_UPDATE_CHECK="0",
+        DOCKPILOT_AUTO_UPDATE="0",
+        HOME=str(home),
+    )
+    result = _run(["bash", str(WRAPPER), "update"], cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stderr
+    assert (work / "VERSION").read_text(encoding="utf-8").strip() == "1.3.0"
+    assert "requirements.txt mudou; atualizando dependências" in result.stdout
+    assert (venv_dir / "bin" / "python").is_file()
+    venv_calls = venv_log.read_text(encoding="utf-8").splitlines()
+    assert len(venv_calls) == 1
+    if kind == "broken-symlink":
+        assert "--clear" not in venv_calls[0]
+        assert "removendo symlink quebrado" in result.stderr
+    elif kind == "regular-file":
+        assert "--clear" not in venv_calls[0]
+        assert "removendo arquivo inválido" in result.stderr
+    else:
+        assert "--clear" in venv_calls[0]
+        assert "recriando ambiente .venv incompleto" in result.stderr
+    pip_calls = pip_log.read_text(encoding="utf-8").splitlines()
+    assert len(pip_calls) == 1
+    assert "-m pip install" in pip_calls[0]
+    assert "--require-hashes" in pip_calls[0]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git não disponível")
+@pytest.mark.parametrize("args", [["start", "--stop"], ["--stop"]])
+def test_wrapper_start_stop_skips_auto_update_and_release_check(tmp_path, args):
+    fake_python = "#!/bin/sh\nprintf 'RUN:%s\\n' \"$*\"\n"
+    origin, work = _make_remote_and_work(tmp_path, fake_python=fake_python)
+    other = _clone_other(tmp_path, origin)
+    _commit(other, "feat: versão 1.3.0", {"VERSION": "1.3.0\n"})
+    _git(other, "push", "-q", "origin", "main")
+
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    curl_log = tmp_path / "curl.log"
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(curl_log))}\n"
+        "printf '{\"tag_name\":\"v9.9.9\"}\\n'\n",
+        encoding="utf-8",
+    )
+    fake_curl.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env(
+        DOCKPILOT_DIR=str(work),
+        DOCKPILOT_AUTO_UPDATE="1",
+        DOCKPILOT_UPDATE_CHECK="1",
+        DOCKPILOT_UPDATE_REPO="owner/repo",
+        HOME=str(home),
+        PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+    )
+    result = _run(["bash", str(WRAPPER), *args], cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stderr
+    assert "RUN:" in result.stdout and "--stop" in result.stdout
+    assert (work / "VERSION").read_text(encoding="utf-8").strip() == "1.2.0"
+    assert "atualizado automaticamente" not in result.stdout
+    assert not curl_log.exists()
+
+
+def test_wrapper_valid_version_requires_exact_semver():
+    text = WRAPPER.read_text(encoding="utf-8")
+    start = text.index("_valid_version() {")
+    end = text.index("\n}\n", start) + len("\n}\n")
+    snippet = text[start:end] + '\n_valid_version "$1"\n'
+    for version in ("0.0.0", "1.2.3", "10.20.30"):
+        result = _run(["sh", "-c", snippet, "sh", version])
+        assert result.returncode == 0, f"versão válida rejeitada: {version!r}"
+    for version in (
+        "", "1", "1.2", "1.2.3.4", "1.2.", ".1.2", "1..2",
+        "v1.2.3", "1.2.3-rc1", " 1.2.3", "1.2.3 ", "1.2.x",
+    ):
+        result = _run(["sh", "-c", snippet, "sh", version])
+        assert result.returncode != 0, f"versão inválida aceita: {version!r}"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git não disponível")
+def test_wrapper_auto_update_uses_tracking_upstream_remote(tmp_path):
+    fake_python = "#!/bin/sh\nprintf 'RUN:%s\\n' \"$*\"\n"
+    origin, work = _make_remote_and_work(
+        tmp_path, fake_python=fake_python, remote_name="upstream"
+    )
+    other = _clone_other(tmp_path, origin)
+    _commit(other, "feat: versão 1.3.0", {"VERSION": "1.3.0\n"})
+    _git(other, "push", "-q", "origin", "main")
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env(
+        DOCKPILOT_DIR=str(work),
+        DOCKPILOT_AUTO_UPDATE="1",
+        DOCKPILOT_UPDATE_CHECK="0",
+        HOME=str(home),
+    )
+    result = _run(["bash", str(WRAPPER), "start"], cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stderr
+    assert "atualizado automaticamente" in result.stdout
+    assert (work / "VERSION").read_text(encoding="utf-8").strip() == "1.3.0"
+    assert "RUN:" in result.stdout

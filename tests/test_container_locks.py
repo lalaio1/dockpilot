@@ -50,6 +50,20 @@ def test_container_lock_nonblocking_conflict_release_and_names():
     with containers_api._container_lock(""):
         with containers_api._container_lock(""):
             pass
+    assert containers_api._container_locks == {}
+    assert containers_api._container_lock_refs == {}
+
+
+def test_container_lock_keeps_entry_while_holder_active():
+    with containers_api._container_lock("app"):
+        assert "app" in containers_api._container_locks
+        with pytest.raises(DockerError):
+            with containers_api._container_lock("app"):
+                pass
+        assert "app" in containers_api._container_locks
+        assert containers_api._container_lock_refs["app"] == 1
+    assert containers_api._container_locks == {}
+    assert containers_api._container_lock_refs == {}
 
 
 def test_locked_endpoints_return_409_without_touching_docker(clean_auth_env, monkeypatch):

@@ -49,7 +49,9 @@ import {
 const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 
 function specSignature(spec) {
-  return JSON.stringify(spec, (key, value) => (key === "start" ? undefined : value));
+  if (!spec || typeof spec !== "object") return JSON.stringify(spec);
+  const { start: _start, ...rest } = spec;
+  return JSON.stringify(rest);
 }
 
 export async function editorPage(ctx) {
@@ -91,6 +93,7 @@ export async function editorPage(ctx) {
   let initialSnapshot = "";
   let initialSpecSignature = "";
   let previewTimer = null;
+  let bypassLeaveGuard = false;
 
   /* ---------------------------------------------------------------------- */
   /* Estruturas HTML                                                        */
@@ -380,7 +383,9 @@ export async function editorPage(ctx) {
       if (rep === "volumes" && field === "type") {
         if (value === "tmpfs") {
           item.source = "";
-          item.read_only = false;
+          if (typeof item.tmpfs_options !== "string") item.tmpfs_options = "";
+        } else {
+          item.tmpfs_options = "";
         }
         renderRepeater("volumes");
       }
@@ -573,6 +578,20 @@ export async function editorPage(ctx) {
       if (v.type === "bind" && !String(v.source || "").trim()) {
         return fail(`O volume bind na linha ${i + 1} precisa de um caminho de origem no host.`, "volumes");
       }
+      if (v.type === "tmpfs") {
+        const rawOptions = String(v.tmpfs_options || "").trim();
+        if (rawOptions) {
+          const tokens = rawOptions.split(",").map((token) => token.trim()).filter(Boolean);
+          if (tokens.length > 64) {
+            return fail(`Há opções de tmpfs demais na linha ${i + 1} de Volumes.`, "volumes");
+          }
+          for (const token of tokens) {
+            if (token.length > 128 || token.startsWith("-") || !/^[A-Za-z0-9_.%+-]+(?:=[A-Za-z0-9_.%+-]+)?$/.test(token)) {
+              return fail(`Opção de tmpfs inválida na linha ${i + 1} de Volumes: "${token.slice(0, 80)}". Use opções separadas por vírgula (ex.: size=64m,noexec).`, "volumes");
+            }
+          }
+        }
+      }
     }
 
     if ((s.networks || []).length && s.network_mode && !["", "default"].includes(s.network_mode)) {
@@ -681,6 +700,7 @@ export async function editorPage(ctx) {
         const res = await api.containers.create(payload);
         toast(res.message || "Container criado com sucesso.", "success");
         restoreButton = false;
+        bypassLeaveGuard = true;
         await ctx.refreshChrome();
         ctx.navigate("/containers");
         return;
@@ -735,18 +755,21 @@ export async function editorPage(ctx) {
     }
   }
 
+  async function confirmDiscard() {
+    if (!isDirty()) return true;
+    return confirmDialog({
+      title: "Descartar alterações?",
+      message: "Há alterações não salvas neste formulário. Se sair agora, elas serão perdidas.",
+      confirmText: "Sair sem salvar",
+      cancelText: "Continuar editando",
+      tone: "danger",
+      iconName: "alert-triangle",
+    });
+  }
+
   async function goBack() {
-    if (isDirty()) {
-      const ok = await confirmDialog({
-        title: "Descartar alterações?",
-        message: "Há alterações não salvas neste formulário. Se sair agora, elas serão perdidas.",
-        confirmText: "Sair sem salvar",
-        cancelText: "Continuar editando",
-        tone: "danger",
-        iconName: "alert-triangle",
-      });
-      if (!ok) return;
-    }
+    if (!(await confirmDiscard())) return;
+    bypassLeaveGuard = true;
     ctx.navigate("/containers");
   }
 
@@ -782,7 +805,7 @@ export async function editorPage(ctx) {
       spec[key] = src[key] && typeof src[key] === "object" ? { ...src[key] } : {};
     }
     spec.ports = spec.ports.map((p) => ({ host_ip: "", host_port: "", container_port: "", protocol: "tcp", ...p }));
-    spec.volumes = spec.volumes.map((v) => ({ type: "volume", source: "", target: "", read_only: false, ...v }));
+    spec.volumes = spec.volumes.map((v) => ({ type: "volume", source: "", target: "", read_only: false, tmpfs_options: "", ...v }));
     spec.networks = spec.networks.map((n) => ({ name: "", ipv4_address: "", aliases: [], ...n, aliases: Array.isArray(n.aliases) ? [...n.aliases] : [] }));
     spec.ulimits = spec.ulimits.map((u) => ({ name: "nofile", soft: 0, hard: 0, ...u }));
     if (cloneAsNew) {
@@ -1057,8 +1080,22 @@ export async function editorPage(ctx) {
 
   return {
     refresh: async () => {
-      if (saving) return;
+      if (destroyed || saving || loading || isDirty()) return false;
       await load();
+      return true;
+    },
+    silentRefresh: async () => {
+      if (destroyed || saving || loading || isDirty()) return false;
+      await load();
+      return true;
+    },
+    beforeLeave: async () => {
+      if (destroyed || bypassLeaveGuard) return true;
+      if (saving) {
+        toast("Aguarde o salvamento terminar antes de sair.", "warning");
+        return false;
+      }
+      return confirmDiscard();
     },
     destroy: () => {
       destroyed = true;

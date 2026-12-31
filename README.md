@@ -16,11 +16,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-1.2.0-e8a33d" alt="Versão 1.2.0">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-1.2.3-e8a33d" alt="Versão 1.2.3">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white" alt="Docker">
-  <img src="https://img.shields.io/badge/testes-573%20passando-brightgreen" alt="573 testes passando">
+  <img src="https://img.shields.io/badge/testes-676%20passando-brightgreen" alt="676 testes passando">
   <img src="https://img.shields.io/badge/Linux%20%7C%20Windows-suportado-555" alt="Linux e Windows">
   <img src="https://img.shields.io/badge/licen%C3%A7a-MIT-blue" alt="Licença MIT">
 </p>
@@ -626,7 +626,7 @@ data/                       # settings.json, profiles.json, audit.jsonl e dockpi
 python3 -m pytest -q
 ```
 
-A suíte (**573 testes**) não precisa do daemon Docker nem de internet: cobre validações
+A suíte (**676 testes**) não precisa do daemon Docker nem de internet: cobre validações
 e endurecimento de modelos, tradução de argumentos, stores, API, autenticação (login,
 cookie/sessão, revogação, logout, redirecionamento, rate-limit, CSRF e WebSocket),
 cabeçalhos/CSP/nonce/limites HTTP, túnel (parsing de URL, confirmação de DNS via DoH com
@@ -638,17 +638,17 @@ integração completa do `--tunnel` com um `cloudflared` falso), os recursos de 
 preferências, ações em lote com lock, inspeção/prune de volumes e redes e validação de
 preferências de aparência) e:
 
-- **Suporte Windows (79 testes em `tests/test_windows_support.py`):** validado por mocks no Linux (sem hardware Windows real), cobrindo detecção de plataforma e dicas, quoting PowerShell, PID/processos e `--stop` via Win32 (`pid_alive` nunca usa `os.kill(pid, 0)`), `taskkill`/`TerminateProcess`, Job Objects, `--auth-file` sem checagem de modo POSIX no Windows, PID sem `chmod`, caminhos de `cloudflared.exe` e hashes das builds Windows, inicializadores `run.ps1`/`run.bat`/`run.py`, terminal ConPTY (`pywinpty`) — incluindo teardown blindado contra cancelamento do escopo anyio do `TestClient` — e pipes do CLI Docker via threads.
-- **Arquivos de containers (113 testes em `tests/test_container_files.py`):** validação de caminhos, listagem, workdir, preview texto/binário, edição e salvamento atômico de texto (UTF-8, permissões, conflitos e limites), criação de arquivos/pastas, renomeação, movimentação e exclusão (incluindo validação de nomes, conflitos, symlinks, seleção máxima e códigos de erro), download individual, archive `.tar.gz` (seleção, limites, symlinks ignorados), upload com conflito/`overwrite`, streaming e limites de tamanho, erros e autenticação/CSRF.
+- **Suporte Windows (83 testes em `tests/test_windows_support.py`):** validado por mocks no Linux (sem hardware Windows real), cobrindo detecção de plataforma e dicas, quoting PowerShell, PID/processos e `--stop` via Win32 (`pid_alive` nunca usa `os.kill(pid, 0)`), `taskkill`/`TerminateProcess`, Job Objects, `--auth-file` sem checagem de modo POSIX no Windows, PID sem `chmod`, caminhos de `cloudflared.exe` e hashes das builds Windows, inicializadores `run.ps1`/`run.bat`/`run.py`, terminal ConPTY (`pywinpty`) — incluindo teardown blindado contra cancelamento do escopo anyio do `TestClient` — e pipes do CLI Docker via threads.
+- **Arquivos de containers (114 testes em `tests/test_container_files.py`):** validação de caminhos, listagem, workdir, preview texto/binário, edição e salvamento atômico de texto (UTF-8, permissões, conflitos e limites), criação de arquivos/pastas, renomeação, movimentação e exclusão (incluindo validação de nomes, conflitos, symlinks, seleção máxima e códigos de erro), download individual, archive `.tar.gz` (seleção, limites, symlinks ignorados), upload com conflito/`overwrite`, streaming e limites de tamanho, erros e autenticação/CSRF.
 - **Gerenciador de arquivos e editor no front-end (9 testes em `tests/test_file_manager_frontend.py`):** marcadores e contratos do cliente REST/SSE, criação/renomeação/movimento/exclusão na interface, upload por arrastar-e-soltar com progresso e cancelamento, destaque de sintaxe com números de linha, busca interna e confirmação com diff antes de salvar.
 - **Streams em tempo real (8 testes em `tests/test_streams.py`):** SSE de logs (`docker logs --follow`) e de eventos do Docker (`docker events`), parâmetros inválidos, falhas do daemon, normalização de eventos, autenticação/revogação de sessão e marcadores do front-end (sem polling de 2 s).
 - **Streaming de imagens (17 testes em `tests/test_image_stream.py`):** argumentos compartilhados de pull/build, endpoints SSE com eventos `progress`/`done`/`error`, cancelamento, liberação de slots e locks, validação de entrada, autenticação e marcadores do front-end (progresso, cancelar e fallback bloqueante).
 - **Auditoria (17 testes em `tests/test_audit.py`):** mapeamento de ações e sanitização, retenção/limpeza/linhas corrompidas, escrita não fatal, filtragem de rotas, gravação sem vazar query/corpo/senhas, modo desativado, ator autenticado, eventos de login/logout (sucesso, falha e bloqueio por rate-limit/origem sem senhas/tokens), endpoints e marcadores da interface.
 - **Monitoramento (10 testes em `tests/test_monitor_enhancements.py`):** enriquecimento puro de métricas com estado/saúde/alerta, preservação de dados e não mutação, detecção de `unhealthy`, healthcheck iniciando, containers reiniciando sem métricas, ordenação canônica de alertas, integração em `/api/system/stats`, tolerância a falha de inventário e marcadores de histórico/sparklines na interface.
 - **Loja de imagens (22 testes em `tests/test_image_store.py`):** catálogo offline (28 itens/87 referências, categorias Windows/Linux/Outros, unicidade), API `GET /api/images/store`, sincronização com imagens locais e marcadores do front-end (modal de detalhes com seleção de versão acessível e carga inicial do contador).
-- **Versão e atualizações (11 testes em `tests/test_version_update.py`):** `VERSION` como fonte única, semver e comparação de releases, cache/erros/desativação e repositório configurável, restrição de URL, endpoint `/api/system/update` com e sem `force`, e marcadores de versão/notificação na interface.
-- **Instalador, auto-update e releases (42 testes em `tests/test_install_release.py`):** sintaxe e comportamento do `install.sh` (Linux, sem root, flags, PATH, `.auto-update`), wrapper `dockpilot` (start/stop/update/status/version, fast-forward, árvore suja, timeout, aviso de nova versão), `bump_version.py` (Conventional Commits, breaking, notas, stdin/arquivo) e validação dos workflows de CI e auto-release (permissões, tag, GitHub Release, `--initial-release` e loop de commits).
-- **Túnel e prontidão DNS (33 testes em `tests/test_tunnel.py`, mais 9 em `tests/test_tunnel_security.py`):** parsing de hostname/URL, respostas DoH (A/CNAME/AAAA), NXDOMAIN seguido de sucesso, respostas inválidas, falhas de rede e fallback para o resolvedor do sistema, callbacks `on_ready`/`on_ready_timeout`, timeout, interrupção por `stop()` e isolamento de exceções; o fluxo CLI com `cloudflared` falso usa `DOCKPILOT_TUNNEL_DNS_CHECK=0` para não depender de rede.
+- **Versão e atualizações (12 testes em `tests/test_version_update.py`):** `VERSION` como fonte única, semver e comparação de releases, cache/erros/desativação e repositório configurável, restrição de URL, endpoint `/api/system/update` com e sem `force`, e marcadores de versão/notificação na interface.
+- **Instalador, auto-update e releases (56 testes em `tests/test_install_release.py`):** sintaxe e comportamento do `install.sh` (Linux, sem root, flags, PATH, `.auto-update`, `HOME` ausente e reparo de `.venv`), wrapper `dockpilot` (start/stop/update/status/version, fast-forward, árvore suja, timeout, aviso de nova versão, reparo de `.venv`, remote upstream e validação de semver), `bump_version.py` (Conventional Commits, breaking, notas, stdin/arquivo e `existing_tag`) e validação dos workflows de CI e auto-release (permissões, tag, GitHub Release, `--initial-release`, rerun e loop de commits).
+- **Túnel e prontidão DNS (38 testes em `tests/test_tunnel.py`, mais 9 em `tests/test_tunnel_security.py`):** parsing de hostname/URL, respostas DoH (A/CNAME/AAAA), NXDOMAIN seguido de sucesso, respostas inválidas, falhas de rede e fallback para o resolvedor do sistema, callbacks `on_ready`/`on_ready_timeout`, timeout, interrupção por `stop()` e isolamento de exceções; o fluxo CLI com `cloudflared` falso usa `DOCKPILOT_TUNNEL_DNS_CHECK=0` para não depender de rede.
 
 Testes end-to-end (Chromium/Playwright) também foram executados com um Docker simulado,
 cobrindo a loja (7/7 cenários) e o navegador de arquivos (5/5 cenários), incluindo mobile.

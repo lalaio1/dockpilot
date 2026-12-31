@@ -149,8 +149,23 @@ export async function dashboardPage(ctx) {
 
   function resourceSummaryHtml(connected, info, stats) {
     if (!connected) return "";
-    const host = stats?.host || {};
-    const rows = Array.isArray(stats?.containers) ? stats.containers : [];
+    if (!stats) {
+      return `
+        <section class="dash-resources card card-pad" aria-label="Resumo de recursos">
+          <div class="section-head section-head-flush">
+            <div>
+              <h2>${icon("activity", 16)} Resumo de recursos</h2>
+              <p>Consumo atual dos containers em execução.</p>
+            </div>
+            <a href="#/monitor" class="btn btn-secondary btn-sm">${icon("monitor", 15)} Abrir monitoramento</a>
+          </div>
+          <div class="empty" style="padding:24px 16px">
+            <p style="margin:0">Métricas de recursos indisponíveis no momento. Os gráficos serão atualizados quando a coleta responder.</p>
+          </div>
+        </section>`;
+    }
+    const host = stats.host || {};
+    const rows = Array.isArray(stats.containers) ? stats.containers : [];
     const cpus = Math.max(1, safeInt(host.cpus, safeInt(info.cpus, 1)));
     const memoryTotal = Math.max(1, safeInt(host.memory_total, safeInt(info.memory_total, 1)));
     const cpuSum = rows.reduce((sum, c) => sum + (Number(c.cpu_percent) || 0), 0);
@@ -313,6 +328,10 @@ export async function dashboardPage(ctx) {
           ${recent
             .map((c) => {
               const isRunning = c.state === "running";
+              const isPaused = c.state === "paused";
+              const toggleNext = isRunning ? "stop" : isPaused ? "unpause" : "start";
+              const toggleTitle = isRunning ? "Parar container" : isPaused ? "Retomar container" : "Iniciar container";
+              const toggleClass = isRunning ? "danger" : isPaused ? "accent" : "success";
               const chips = parsePortChips(c.ports).slice(0, 2);
               return `
                 <div class="recent-item">
@@ -331,7 +350,7 @@ export async function dashboardPage(ctx) {
                     ${isRunning
                       ? `<button type="button" class="btn-icon btn-icon-sm accent" data-action="terminal" data-name="${escapeHtml(c.name)}" title="Abrir terminal">${icon("terminal", 15)}</button>`
                       : ""}
-                    <button type="button" class="btn-icon btn-icon-sm ${isRunning ? "danger" : "success"}" data-action="toggle" data-name="${escapeHtml(c.name)}" data-next="${isRunning ? "stop" : "start"}" title="${isRunning ? "Parar container" : "Iniciar container"}">${icon(isRunning ? "stop" : "play", 14)}</button>
+                    <button type="button" class="btn-icon btn-icon-sm ${toggleClass}" data-action="toggle" data-name="${escapeHtml(c.name)}" data-next="${toggleNext}" title="${toggleTitle}">${icon(isRunning ? "stop" : "play", 14)}</button>
                   </div>
                 </div>
               `;

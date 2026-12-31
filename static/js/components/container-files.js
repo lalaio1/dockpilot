@@ -1445,7 +1445,7 @@ export function openContainerFilesModal(container) {
           <div class="files-find hidden" data-preview-find>
             <label class="files-find-input">
               ${icon("search", 13)}
-              <input type="search" data-preview-find-input placeholder="Buscar no arquivo…" autocomplete="off" spellcheck="false" aria-label="Buscar no arquivo">
+              <input type="search" data-preview-find-input data-modal-escape-local placeholder="Buscar no arquivo…" autocomplete="off" spellcheck="false" aria-label="Buscar no arquivo">
             </label>
             <button type="button" class="files-find-case" data-preview-find-case aria-pressed="false" title="Diferenciar maiúsculas e minúsculas" aria-label="Diferenciar maiúsculas e minúsculas">Aa</button>
             <span class="files-find-count" data-preview-find-count aria-live="polite">0/0</span>
@@ -1515,6 +1515,12 @@ export function openContainerFilesModal(container) {
       downloadBtn.disabled = saving || confirmingSave;
       cancelEditBtn.disabled = saving || confirmingSave;
       saveBtn.disabled = saving || confirmingSave || !editDirty;
+      const dismissLocked = (editing && editDirty) || saving || confirmingSave;
+      previewModal.setDismissible(!dismissLocked);
+      previewModal.overlay.querySelectorAll("[data-modal-close]").forEach((closeButton) => {
+        closeButton.disabled = dismissLocked;
+        closeButton.title = editing && editDirty ? "Salve ou cancele a edição para fechar" : "";
+      });
     }
 
     function renderPreviewMeta(data, { isEditing = false } = {}) {
@@ -1666,13 +1672,15 @@ export function openContainerFilesModal(container) {
     }
 
     function stepFind(delta) {
-      if (flushPendingFind() && !findState.matches.length) {
+      const flushed = flushPendingFind();
+      if (flushed && !findState.matches.length) {
         applyFindView({ select: false });
         return;
       }
       if (!findState.matches.length) return;
       const total = findState.matches.length;
-      findState.index = (findState.index + delta + total) % total;
+      if (flushed) findState.index = delta > 0 ? 0 : total - 1;
+      else findState.index = (findState.index + delta + total) % total;
       updateFindUi();
       applyFindView();
     }
@@ -2373,6 +2381,7 @@ export function openContainerFilesModal(container) {
     const form = formModal.body.querySelector("form");
     const alertBox = formModal.body.querySelector(".js-form-alert");
     const submitBtn = formModal.foot.querySelector("[data-files-form-submit]");
+    const closeButtons = Array.from(formModal.overlay.querySelectorAll("[data-modal-close]"));
     let busy = false;
     setTimeout(() => {
       if (formModal.closed) return;
@@ -2398,6 +2407,8 @@ export function openContainerFilesModal(container) {
         return;
       }
       busy = true;
+      formModal.setDismissible(false);
+      closeButtons.forEach((closeButton) => { closeButton.disabled = true; });
       setButtonLoading(submitBtn, true, "Salvando…");
       try {
         const result = await request(built.payload, built);
@@ -2416,7 +2427,11 @@ export function openContainerFilesModal(container) {
         if (!conflict) toastApiError(error);
       } finally {
         busy = false;
-        if (!formModal.closed) setButtonLoading(submitBtn, false);
+        if (!formModal.closed) {
+          formModal.setDismissible(true);
+          closeButtons.forEach((closeButton) => { closeButton.disabled = false; });
+          setButtonLoading(submitBtn, false);
+        }
       }
     });
     return formModal;
@@ -2770,7 +2785,7 @@ export function openContainerFilesModal(container) {
   }
 
   function canDropAt(destination) {
-    if (!dragPaths.length) return false;
+    if (!dragPaths.length || isBusy()) return false;
     return !validateMoveTarget(dragPaths, destination);
   }
 
@@ -2854,7 +2869,10 @@ export function openContainerFilesModal(container) {
       showInlineAlert(alertHost, validation, "warning");
       return;
     }
-    if (isBusy()) return;
+    if (isBusy()) {
+      showInlineAlert(alertHost, "Aguarde a operação atual terminar antes de mover itens.", "warning");
+      return;
+    }
     state.mutationBusy = true;
     state.status = "Movendo…";
     showInlineAlert(alertHost, "");

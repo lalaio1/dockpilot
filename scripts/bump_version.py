@@ -530,6 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     bump = "none"
     next_version: str | None = None
     tag: str | None = None
+    existing_tag: str | None = None
     reason = ""
 
     if not selected:
@@ -541,6 +542,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         candidate_tag = f"{TAG_PREFIX}{current_version}"
         if repo_for_tags is not None and tag_exists(repo_for_tags, candidate_tag):
             changed = False
+            existing_tag = candidate_tag
             next_version = None
             bump = "none"
             reason = f"tag {candidate_tag} já existe"
@@ -552,6 +554,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         candidate_tag = f"{TAG_PREFIX}{next_version}"
         if repo_for_tags is not None and tag_exists(repo_for_tags, candidate_tag):
             changed = False
+            existing_tag = candidate_tag
             next_version = None
             tag = None
             bump = "none"
@@ -579,6 +582,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "current_version": current_version,
         "next_version": next_version,
         "tag": tag,
+        "existing_tag": existing_tag,
         "bump": bump,
         "previous_tag": last_tag,
         "range": used_range,
@@ -596,6 +600,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"current_version={current_version}")
         print(f"next_version={next_version or ''}")
         print(f"tag={tag or ''}")
+        print(f"existing_tag={existing_tag or ''}")
         print(f"bump={bump}")
         print(f"changed={'true' if changed else 'false'}")
         print(f"initial={'true' if initial and changed else 'false'}")

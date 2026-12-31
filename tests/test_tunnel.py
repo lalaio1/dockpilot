@@ -771,3 +771,131 @@ def test_tunnel_process_readiness_callback_errors_do_not_break_thread(clean_tunn
         assert not tp._ready_thread.is_alive()
     finally:
         tp.stop()
+
+
+class _GatedStdout:
+    def __init__(self, lines, entered, release):
+        self._lines = list(lines)
+        self._entered = entered
+        self._release = release
+        self._index = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._index >= len(self._lines):
+            self._entered.set()
+            self._release.wait(2)
+            raise StopIteration
+        line = self._lines[self._index]
+        self._index += 1
+        self._entered.set()
+        self._release.wait(2)
+        return line
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["INF |  https://parado-teste.trycloudflare.com  |\n"],
+        ["ERR failed to request quick Tunnel\n"],
+        [],
+    ],
+)
+def test_tunnel_process_suppresses_callbacks_after_stop(clean_tunnel_env, lines):
+    clean_tunnel_env.setattr(tunnel.plat, "is_windows", lambda: False)
+    entered = threading.Event()
+    release = threading.Event()
+    proc = _FakeProc([])
+    proc.stdout = _GatedStdout(lines, entered, release)
+    clean_tunnel_env.setattr(
+        tunnel.subprocess, "Popen", lambda command, **kwargs: proc
+    )
+    urls, errors, ready_events = [], [], []
+    tp = tunnel.TunnelProcess(
+        "/fake/cloudflared",
+        8765,
+        on_url=urls.append,
+        on_error=errors.append,
+        on_ready=lambda *args: ready_events.append(args),
+    )
+    tp.start()
+    try:
+        assert entered.wait(2), "thread não chegou ao stdout"
+        tp.stop()
+        release.set()
+        assert tp.thread is not None
+        tp.thread.join(2)
+        assert not tp.thread.is_alive()
+        assert urls == []
+        assert errors == []
+        assert ready_events == []
+        assert tp.url is None
+        assert tp._ready_thread is None
+    finally:
+        release.set()
+        tp.stop()
+
+
+def test_tunnel_process_on_url_stop_skips_readiness_and_errors(clean_tunnel_env):
+    clean_tunnel_env.setattr(tunnel.plat, "is_windows", lambda: False)
+    proc = _FakeProc(
+        [
+            "INF |  https://callback-stop.trycloudflare.com  |\n",
+            "ERR mensagem posterior\n",
+        ]
+    )
+    clean_tunnel_env.setattr(
+        tunnel.subprocess, "Popen", lambda command, **kwargs: proc
+    )
+    urls, errors, ready_events = [], [], []
+    holder = {}
+
+    def on_url(url):
+        urls.append(url)
+        holder["tp"].stop()
+
+    tp = tunnel.TunnelProcess(
+        "/fake/cloudflared",
+        8765,
+        on_url=on_url,
+        on_error=errors.append,
+        on_ready=lambda *args: ready_events.append(args),
+        on_ready_timeout=lambda *args: ready_events.append(args),
+        dns_checker=lambda url: True,
+        readiness_interval=0.01,
+        readiness_timeout=1.0,
+    )
+    holder["tp"] = tp
+    tp.start()
+    try:
+        assert tp.thread is not None
+        tp.thread.join(2)
+        assert not tp.thread.is_alive()
+        assert urls == ["https://callback-stop.trycloudflare.com"]
+        assert tp.url == "https://callback-stop.trycloudflare.com"
+        assert errors == []
+        assert ready_events == []
+        assert tp._ready_thread is None
+    finally:
+        tp.stop()
+
+
+def test_tunnel_readiness_helpers_noop_after_stop(clean_tunnel_env):
+    ready_events, timeout_events = [], []
+    tp = tunnel.TunnelProcess(
+        "/fake/cloudflared",
+        8765,
+        on_ready=lambda *args: ready_events.append(args),
+        on_ready_timeout=lambda *args: timeout_events.append(args),
+    )
+    tp.stop()
+    tp._start_readiness("https://parado.trycloudflare.com")
+    assert tp._ready_thread is None
+    tp._notify_ready_callback(tp.on_ready, "https://parado.trycloudflare.com", 0.1)
+    tp._notify_ready_callback(
+        tp.on_ready_timeout, "https://parado.trycloudflare.com", 0.1
+    )
+    assert ready_events == []
+    assert timeout_events == []

@@ -456,9 +456,28 @@ class DockerClient:
 
     def ping(self) -> dict[str, Any]:
         proc = self._run(["version", "--format", "{{json .}}"], timeout=10)
-        data = json.loads(proc.stdout or "{}")
-        server = data.get("Server") or {}
-        client = data.get("Client") or {}
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise DockerError(
+                "Resposta inválida do Docker ao consultar a versão.", status_code=502
+            ) from exc
+        if not isinstance(data, dict):
+            raise DockerError(
+                "Resposta inválida do Docker ao consultar a versão.", status_code=502
+            )
+        server = data.get("Server")
+        client = data.get("Client")
+        if server is not None and not isinstance(server, dict):
+            raise DockerError(
+                "Resposta inválida do Docker ao consultar a versão.", status_code=502
+            )
+        if client is not None and not isinstance(client, dict):
+            raise DockerError(
+                "Resposta inválida do Docker ao consultar a versão.", status_code=502
+            )
+        server = server or {}
+        client = client or {}
         if not server.get("Version"):
             raise DockerError("Daemon do Docker indisponível.", status_code=503)
         return {
@@ -474,6 +493,8 @@ class DockerClient:
             version = self.ping()
             info_raw = self._run(["info", "--format", "{{json .}}"], timeout=15).stdout
             info = json.loads(info_raw or "{}")
+            if not isinstance(info, dict):
+                raise ValueError("Resposta inesperada do Docker.")
             df_proc = self._run(
                 ["system", "df", "--format", "{{json .}}"], timeout=20, check=False
             )
@@ -576,6 +597,10 @@ class DockerClient:
             raise DockerError("Resposta inválida do Docker ao inspecionar o container.", status_code=502) from exc
         if not isinstance(data, list) or not data:
             raise DockerError("Container não encontrado.", status_code=404)
+        if not isinstance(data[0], dict):
+            raise DockerError(
+                "Resposta inválida do Docker ao inspecionar o container.", status_code=502
+            )
         return data[0]
 
     def container_exists(self, name: str) -> bool:
@@ -782,6 +807,12 @@ class DockerClient:
             if dangling:
                 reference = full_id
                 display = "<sem tag>"
+            elif tag == "<none>":
+                reference = full_id
+                display = repository
+            elif repository == "<none>":
+                reference = full_id
+                display = tag
             else:
                 reference = f"{repository}:{tag}"
                 display = reference
@@ -814,6 +845,10 @@ class DockerClient:
             raise DockerError("Resposta inválida do Docker ao inspecionar a imagem.", status_code=502) from exc
         if not isinstance(data, list) or not data:
             raise DockerError("Imagem não encontrada.", status_code=404)
+        if not isinstance(data[0], dict):
+            raise DockerError(
+                "Resposta inválida do Docker ao inspecionar a imagem.", status_code=502
+            )
         return data[0]
 
     def acquire_heavy_slot(self) -> bool:

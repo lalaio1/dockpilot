@@ -83,7 +83,11 @@ Variáveis de ambiente reconhecidas:
 O instalador cria/valida `<instalação>/.venv` e instala as dependências com
 `pip install --require-hashes -r requirements.txt`. Se as dependências já
 estiverem funcionais, a instalação é pulada. O `requirements.txt` do projeto é
-usado sem modificações e sem fontes extras de pacotes.
+usado sem modificações e sem fontes extras de pacotes. Se a `.venv` estiver
+incompleta ou com symlink quebrado (após atualização do Python ou mudança de
+diretório), o instalador e o wrapper a recriam automaticamente com
+`python -m venv --clear`. Com `--dir` absoluto e `--no-path`, o instalador não
+exige `HOME` definido.
 
 ## PATH e comando `dockpilot`
 
@@ -192,8 +196,9 @@ antes de removê-lo.
   `source ~/.bashrc`; confira se `~/.local/bin` está no `PATH`; como
   alternativa execute `~/.local/share/dockpilot/scripts/dockpilot`.
 - **Falha ao instalar dependências**: verifique conexão HTTPS e proxy; rode o
-  `install.sh` novamente (a `.venv` existente é reaproveitada). Manualmente:
-  `.venv/bin/python -m pip install --require-hashes -r requirements.txt`.
+  `install.sh` novamente (a `.venv` existente é reaproveitada; se estiver
+  incompleta ou com symlink quebrado, é recriada com `venv --clear`).
+  Manualmente: `.venv/bin/python -m pip install --require-hashes -r requirements.txt`.
 - **`git` ausente**: instale `git` (ex.: `sudo apt install git`) ou execute o
   instalador dentro de um checkout local. Sem git o auto-update e
   `dockpilot update` ficam indisponíveis.

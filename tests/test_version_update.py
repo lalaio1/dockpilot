@@ -221,6 +221,61 @@ def test_update_status_coalesces_concurrent_force_and_does_not_block_other_versi
     time.sleep(0.01)
 
 
+def test_update_status_force_generation_is_scoped_per_key(monkeypatch):
+    monkeypatch.setenv("DOCKPILOT_UPDATE_CHECK", "1")
+    monkeypatch.setenv("DOCKPILOT_UPDATE_REPO", "lalaio1/dockpilot")
+    calls = {"a": 0, "b": 0}
+
+    def fetch_a(repo):
+        calls["a"] += 1
+        return {
+            "latest_version": "1.4.0",
+            "release_url": "https://github.com/lalaio1/dockpilot/releases/tag/v1.4.0",
+        }
+
+    def fetch_b(repo):
+        calls["b"] += 1
+        return {
+            "latest_version": "2.1.0",
+            "release_url": "https://github.com/lalaio1/dockpilot/releases/tag/v2.1.0",
+        }
+
+    seeded = updates.get_update_status(
+        current_version="1.2.0", fetcher=fetch_a, now=10.0
+    )
+    assert seeded["latest_version"] == "1.4.0"
+    assert calls == {"a": 1, "b": 0}
+
+    real_key_lock = updates._key_lock
+    triggered = False
+
+    def hooked_key_lock(cache_key: str):
+        nonlocal triggered
+        if cache_key.endswith("|1.2.0") and not triggered:
+            triggered = True
+            # Uma atualização de OUTRA chave incrementa o cache global, mas
+            # não pode fazer a força desta chave reaproveitar cache antigo.
+            other = updates.get_update_status(
+                current_version="2.0.0", fetcher=fetch_b, now=10.0
+            )
+            assert other["latest_version"] == "2.1.0"
+        return real_key_lock(cache_key)
+
+    monkeypatch.setattr(updates, "_key_lock", hooked_key_lock)
+    forced = updates.get_update_status(
+        current_version="1.2.0", fetcher=fetch_a, force=True, now=11.0
+    )
+    assert forced["cached"] is False
+    assert forced["latest_version"] == "1.4.0"
+    assert calls == {"a": 2, "b": 1}
+    assert updates._cache_generations["lalaio1/dockpilot|1.2.0"] == 2
+    assert updates._cache_generations["lalaio1/dockpilot|2.0.0"] == 1
+
+    updates.clear_update_cache()
+    assert updates._cache == {}
+    assert updates._cache_generations == {}
+
+
 def test_update_status_caches_and_force_refreshes(monkeypatch):
     monkeypatch.setenv("DOCKPILOT_UPDATE_CHECK", "1")
     monkeypatch.setenv("DOCKPILOT_UPDATE_REPO", "lalaio1/dockpilot")

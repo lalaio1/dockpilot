@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 
 from docker_admin.models import AppSettings, TerminalConfig
@@ -70,6 +71,51 @@ def test_profile_store_handles_corrupt_files_and_shapes(tmp_path):
     path.write_text('{"profiles": "invalido", "other": {}}', encoding="utf-8")
     assert set(store.all()) == {"other"}
     assert store.get("profiles") is None
+
+
+def test_profile_store_supports_profile_named_profiles_and_legacy_wrapper(tmp_path):
+    path = tmp_path / "profiles.json"
+    store = ProfileStore(path)
+
+    path.write_text(
+        json.dumps(
+            {
+                "profiles": {
+                    "spec": {"image": "alpine"},
+                    "managed": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert set(store.all()) == {"profiles"}
+    profile = store.get("profiles")
+    assert profile is not None and profile["spec"] == {"image": "alpine"}
+    assert profile["managed"] is True
+
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "profiles": {
+                    "app": {"spec": {"image": "nginx"}, "managed": True},
+                    "web": {"spec": {"image": "httpd"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert set(store.all()) == {"app", "web"}
+    assert store.get("app")["spec"]["image"] == "nginx"
+    assert store.get("web")["spec"]["image"] == "httpd"
+    assert store.get("profiles") is None
+
+    path.write_text(
+        json.dumps({"version": 2, "profiles": {"app": {"spec": {"image": "x"}}}}),
+        encoding="utf-8",
+    )
+    assert set(store.all()) == {"profiles"}
+    assert store.get("app") is None
 
 
 def test_resolved_terminal_prefers_container_profile(tmp_path):
