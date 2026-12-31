@@ -3,6 +3,15 @@
    ========================================================================== */
 
 /** Divide uma string em argumentos, respeitando aspas simples/duplas e escapes. */
+// Conjunto de str.isspace() do Python (inclui U+0085 e U+001C–U+001F; não inclui U+FEFF).
+const PY_WHITESPACE_RE =
+  /[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
+
+/** Indica se o texto contém algum caractere considerado espaço pelo Python. */
+export function hasPythonWhitespace(value) {
+  return PY_WHITESPACE_RE.test(String(value ?? ""));
+}
+
 export function parseArgs(input) {
   const text = String(input ?? "");
   const tokens = [];

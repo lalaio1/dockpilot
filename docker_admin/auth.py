@@ -9,7 +9,7 @@ import re
 import secrets
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
 from typing import Callable
@@ -161,27 +161,48 @@ class LoginRateLimiter:
         max_attempts: int = 5,
         window: float = 300.0,
         global_max_attempts: int = 100,
+        max_keys: int = 1024,
+        sweep_interval: int = 256,
     ) -> None:
         self.max_attempts = max_attempts
         self.window = float(window)
         self.global_max_attempts = global_max_attempts
+        self.max_keys = max(1, int(max_keys))
+        self.sweep_interval = max(1, int(sweep_interval))
         self._lock = threading.Lock()
-        self._failures: dict[str, deque[float]] = {}
+        self._failures: OrderedDict[str, deque[float]] = OrderedDict()
         self._global: deque[float] = deque()
+        self._prune_calls = 0
+
+    def _prune_expired(self, cutoff: float) -> None:
+        stale: list[str] = []
+        for key, bucket in self._failures.items():
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if not bucket:
+                stale.append(key)
+        for key in stale:
+            self._failures.pop(key, None)
 
     def _prune(self, key: str, now: float) -> deque[float]:
         cutoff = now - self.window
+        self._prune_calls += 1
+        if self._prune_calls >= self.sweep_interval:
+            self._prune_calls = 0
+            self._prune_expired(cutoff)
         bucket = self._failures.get(key)
-        if bucket is None:
+        if bucket is not None:
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if not bucket:
+                self._failures.pop(key, None)
+                bucket = deque()
+            else:
+                self._failures.move_to_end(key)
+        else:
             bucket = deque()
-            self._failures[key] = bucket
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
         while self._global and self._global[0] <= cutoff:
             self._global.popleft()
-        if not bucket:
-            self._failures.pop(key, None)
-            bucket = deque()
         return bucket
 
     def retry_after(self, key: str, now: float | None = None) -> int:
@@ -205,7 +226,15 @@ class LoginRateLimiter:
         current = time.time() if now is None else now
         with self._lock:
             self._prune(key, now=current)
-            self._failures.setdefault(key, deque()).append(current)
+            bucket = self._failures.get(key)
+            if bucket is None:
+                if len(self._failures) >= self.max_keys:
+                    self._failures.popitem(last=False)
+                bucket = deque()
+                self._failures[key] = bucket
+            else:
+                self._failures.move_to_end(key)
+            bucket.append(current)
             self._global.append(current)
 
     def reset(self, key: str) -> None:

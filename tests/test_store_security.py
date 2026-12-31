@@ -268,3 +268,64 @@ def test_corrupt_state_is_logged_on_load_and_preserved_on_save(tmp_path, caplog)
     profiles._save({"app": {"name": "app"}})
     assert (tmp_path / "profiles.json.corrupt").read_text(encoding="utf-8") == "{quebrado"
     assert set(profiles.all()) == {"app"}
+
+
+def test_profile_store_preserves_semantically_invalid_versioned_payload(tmp_path):
+    path = tmp_path / "profiles.json"
+    store = ProfileStore(path)
+    original = '{"version": 1, "profiles": {"bom": {"name": "bom"}, "ruim": "nao-e-dict"}}'
+    path.write_text(original, encoding="utf-8")
+    assert set(store.all()) == {"bom"}
+
+    profiles = store.all()
+    profiles["novo"] = {"name": "novo"}
+    store._save(profiles)
+    backup = tmp_path / "profiles.json.corrupt"
+    assert backup.read_text(encoding="utf-8") == original
+    assert set(store.all()) == {"bom", "novo"}
+
+    backup.write_text("anterior", encoding="utf-8")
+    store._save(store.all())
+    assert backup.read_text(encoding="utf-8") == "anterior"
+
+
+def test_profile_store_preserves_invalid_legacy_and_mixed_payload(tmp_path):
+    cases = [
+        '{"app": {"spec": {"image": "alpine"}}, "lixo": "texto", "n": 1}',
+        '{"profiles": "invalido", "other": {}}',
+    ]
+    for index, original in enumerate(cases):
+        path = tmp_path / f"profiles-{index}.json"
+        store = ProfileStore(path)
+        path.write_text(original, encoding="utf-8")
+        assert store.all(), original
+
+        store._save({"novo": {"name": "novo"}})
+        backup = path.with_name(f"{path.name}.corrupt")
+        assert backup.read_text(encoding="utf-8") == original
+        assert set(store.all()) == {"novo"}
+
+
+def test_profile_store_does_not_backup_valid_versioned_or_legacy_profiles(tmp_path):
+    path = tmp_path / "profiles.json"
+    store = ProfileStore(path)
+    for raw in (
+        {"version": 1, "profiles": {"app": {"spec": {"image": "alpine"}}}},
+        {"app": {"spec": {"image": "alpine"}}},
+    ):
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        store._save({"app": {"spec": {"image": "alpine"}}})
+        assert not (tmp_path / "profiles.json.corrupt").exists()
+
+
+def test_profile_store_preserves_versioned_payload_with_unknown_top_level_keys(tmp_path):
+    path = tmp_path / "profiles.json"
+    store = ProfileStore(path)
+    original = '{"version": 1, "profiles": {"app": {}}, "extra": 1}'
+    path.write_text(original, encoding="utf-8")
+    assert set(store.all()) == {"app"}
+
+    store._save(store.all())
+    backup = tmp_path / "profiles.json.corrupt"
+    assert backup.read_text(encoding="utf-8") == original
+    assert set(store.all()) == {"app"}

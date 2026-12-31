@@ -112,12 +112,26 @@ def _valid_settings_payload(payload: bytes) -> bool:
         return False
 
 
+def _profiles_mapping(data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") == 1 and isinstance(data.get("profiles"), dict):
+        return data["profiles"]
+    return data
+
+
 def _valid_profiles_payload(payload: bytes) -> bool:
     try:
         data = json.loads(payload.decode("utf-8"))
     except Exception:
         return False
-    return isinstance(data, dict)
+    profiles = _profiles_mapping(data)
+    if profiles is None:
+        return False
+    if data.get("version") == 1 and isinstance(data.get("profiles"), dict):
+        if set(data) - {"version", "profiles"}:
+            return False
+    return all(isinstance(value, dict) for value in profiles.values())
 
 
 class SettingsStore:
@@ -161,15 +175,8 @@ class ProfileStore:
 
     def _load(self) -> dict[str, dict[str, Any]]:
         raw = _read_json(self.path, label="perfis")
-        if (
-            isinstance(raw, dict)
-            and raw.get("version") == 1
-            and isinstance(raw.get("profiles"), dict)
-        ):
-            profiles = raw["profiles"]
-        elif isinstance(raw, dict):
-            profiles = raw
-        else:
+        profiles = _profiles_mapping(raw)
+        if profiles is None:
             if raw is not None:
                 logger.warning(
                     "Perfis inválidos em %s; usando fallback seguro (formato inesperado).",

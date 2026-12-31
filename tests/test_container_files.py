@@ -3037,6 +3037,153 @@ def test_http_file_mutation_routes_return_409_when_container_locked(
     assert fake_docker.host_path("/app/a.txt").is_file()
 
 
+def _setup_parent_symlinks(fake_docker):
+    fake_docker.mkdir("/real/sub")
+    fake_docker.write("/real/file.txt", "conteudo")
+    fake_docker.write("/real/sub/inner.txt", "interno")
+    fake_docker.symlink("/link", "real")
+    fake_docker.mkdir("/a")
+    fake_docker.symlink("/a/link", "../real")
+
+
+@pytest.mark.parametrize("base", ["/link", "/a/link"])
+def test_read_operations_reject_parent_symlink(fake_docker, base):
+    _setup_parent_symlinks(fake_docker)
+
+    with pytest.raises(DockerError) as exc:
+        cf.list_directory("app", f"{base}/sub")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf._stat_path("app", f"{base}/file.txt")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.preview_file("app", f"{base}/file.txt")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.download_info("app", f"{base}/file.txt")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf._exec_checked("app", cf._CAT_SCRIPT, [f"{base}/file.txt"])
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf._exec_checked(
+            "app",
+            cf._WALK_SCRIPT,
+            [f"{base}/sub", str(cf.MAX_ARCHIVE_DEPTH), "100"],
+        )
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.build_archive_plan("app", [f"{base}/sub"])
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+
+@pytest.mark.parametrize("base", ["/link", "/a/link"])
+def test_write_and_upload_reject_parent_symlink(fake_docker, base):
+    _setup_parent_symlinks(fake_docker)
+
+    with pytest.raises(DockerError) as exc:
+        cf.write_text_file("app", f"{base}/file.txt", "alterado")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.write_text_file("app", f"{base}/new.txt", "novo")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.start_upload("app", f"{base}/sub", "novo.txt", False, 1)
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    assert fake_docker.host_path("/real/file.txt").read_bytes() == b"conteudo"
+    assert not fake_docker.host_path("/real/new.txt").exists()
+    assert not fake_docker.host_path("/real/sub/novo.txt").exists()
+    leftovers = [
+        p.name
+        for folder in (fake_docker.host_path("/real"), fake_docker.host_path("/real/sub"))
+        for p in folder.iterdir()
+        if p.name.startswith(".dockpilot-")
+    ]
+    assert leftovers == []
+
+
+def test_http_files_routes_reject_parent_symlink(client, fake_docker):
+    _setup_parent_symlinks(fake_docker)
+
+    for base in ("/link", "/a/link"):
+        requests = [
+            (
+                "get",
+                "/api/containers/app/files",
+                {"params": {"path": f"{base}/sub"}},
+            ),
+            (
+                "get",
+                "/api/containers/app/files/preview",
+                {"params": {"path": f"{base}/file.txt"}},
+            ),
+            (
+                "get",
+                "/api/containers/app/files/download",
+                {"params": {"path": f"{base}/file.txt"}},
+            ),
+            (
+                "put",
+                "/api/containers/app/files/content",
+                {"json": {"path": f"{base}/file.txt", "content": "x"}},
+            ),
+            (
+                "post",
+                "/api/containers/app/files/archive",
+                {"json": {"paths": [f"{base}/sub"]}},
+            ),
+            (
+                "post",
+                "/api/containers/app/files/upload",
+                {
+                    "params": {"path": f"{base}/sub", "filename": "novo.txt"},
+                    "content": b"x",
+                },
+            ),
+        ]
+        for method, route, kwargs in requests:
+            response = getattr(client, method)(route, **kwargs)
+            assert response.status_code == 400, (base, route)
+            assert "link simbólico" in response.json()["detail"], (base, route)
+
+    assert fake_docker.host_path("/real/file.txt").read_bytes() == b"conteudo"
+    assert not fake_docker.host_path("/real/sub/novo.txt").exists()
+
+
+def test_root_operations_still_work_with_symlinks_present(fake_docker):
+    _setup_parent_symlinks(fake_docker)
+
+    root = cf.list_directory("app", "/")
+    names = {entry["name"] for entry in root["entries"]}
+    assert {"real", "link", "a"}.issubset(names)
+    assert cf._stat_path("app", "/")["type"] == "dir"
+
+    session = cf.start_upload("app", "/", "raiz.txt", False, 2)
+    session.write(b"ok")
+    result = cf.complete_upload(session)
+    assert result["ok"] is True
+    assert fake_docker.host_path("/raiz.txt").read_bytes() == b"ok"
+
+
 def test_create_script_falls_back_to_mv_when_hardlink_fails(tmp_path):
     root = tmp_path / "root"
     app_dir = root / "app"

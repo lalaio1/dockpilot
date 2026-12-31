@@ -34,6 +34,7 @@ logger = logging.getLogger("dockpilot")
 MAX_LOGIN_BODY = 8192
 MAX_REQUEST_BODY = 1024 * 1024
 MAX_FILE_CONTENT_BODY = 16 * 1024 * 1024
+_AUDIT_BLOCKED_CACHE_MAX = 512
 
 DESCRIPTION = """
 Interface web local para administrar o Docker: containers, imagens, volumes, redes,
@@ -265,10 +266,18 @@ def _should_audit_blocked(app: FastAPI, key: str, reason: str, window: float = 6
     last = cache.get(token)
     if isinstance(last, (int, float)) and now - last < window:
         return False
-    if len(cache) > 512:
-        for item_key, item_time in list(cache.items()):
-            if not isinstance(item_time, (int, float)) or now - item_time >= window:
-                cache.pop(item_key, None)
+    cache.pop(token, None)
+    cutoff = now - window
+    while cache:
+        oldest_key = next(iter(cache))
+        oldest_time = cache[oldest_key]
+        if not isinstance(oldest_time, (int, float)) or oldest_time <= cutoff:
+            cache.pop(oldest_key, None)
+        else:
+            break
+    while len(cache) >= _AUDIT_BLOCKED_CACHE_MAX:
+        oldest_key = next(iter(cache))
+        cache.pop(oldest_key, None)
     cache[token] = now
     return True
 
@@ -530,10 +539,9 @@ def create_app() -> FastAPI:
                 headers={"Retry-After": str(wait)},
             )
 
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            value = content_length.strip()
-            if not value.isdigit() or int(value) > MAX_LOGIN_BODY:
+        async def reject_invalid_request() -> JSONResponse:
+            limiter.record_failure(key)
+            if _should_audit_blocked(app, key, "invalid_request"):
                 await _audit_auth_event_async(
                     "auth.login.failed",
                     request,
@@ -542,32 +550,22 @@ def create_app() -> FastAPI:
                     remote=key,
                     reason="invalid_request",
                 )
-                return JSONResponse({"detail": "Requisição inválida."}, status_code=400)
+            return JSONResponse({"detail": "Requisição inválida."}, status_code=400)
+
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            value = content_length.strip()
+            if not value.isdigit() or int(value) > MAX_LOGIN_BODY:
+                return await reject_invalid_request()
 
         body = bytearray()
         try:
             async for chunk in request.stream():
                 if len(body) + len(chunk) > MAX_LOGIN_BODY:
-                    await _audit_auth_event_async(
-                        "auth.login.failed",
-                        request,
-                        status=400,
-                        outcome="error",
-                        remote=key,
-                        reason="invalid_request",
-                    )
-                    return JSONResponse({"detail": "Requisição inválida."}, status_code=400)
+                    return await reject_invalid_request()
                 body.extend(chunk)
         except Exception:
-            await _audit_auth_event_async(
-                "auth.login.failed",
-                request,
-                status=400,
-                outcome="error",
-                remote=key,
-                reason="invalid_request",
-            )
-            return JSONResponse({"detail": "Requisição inválida."}, status_code=400)
+            return await reject_invalid_request()
 
         form = parse_qs(bytes(body).decode("utf-8", errors="replace"))
         user = (form.get("usuario") or [""])[0]

@@ -484,6 +484,42 @@ def test_volume_mount_tmpfs_options_validation_and_normalization():
         )
 
 
+def test_volume_mount_accepts_windows_drive_bind_sources():
+    for source in ("C:\\data", "C:/data", "D:\\Program Files\\dados"):
+        mount = VolumeMount(type="bind", source=source, target="/data")
+        assert mount.source == source
+
+    for bad in (
+        "C:data",
+        "C:\\data:stream",
+        "C:\\data:..\\etc",
+        "C:\\data\\..\\etc",
+        "C:\\a\nb",
+        "C:\\a\x00b",
+        "\\\\server\\share",
+    ):
+        _invalid(VolumeMount, type="bind", source=bad, target="/data")
+    _invalid(VolumeMount, type="bind", source="C:\\data", target="C:\\data")
+
+
+def test_port_mapping_accepts_bracketed_ipv6_and_rejects_bare():
+    assert (
+        PortMapping(host_ip="[::1]", host_port="8080", container_port="80").host_ip
+        == "[::1]"
+    )
+    assert (
+        PortMapping(host_ip="[FD00::0001]", host_port="8080", container_port="80").host_ip
+        == "[fd00::1]"
+    )
+    for host_ip in ("::1", "fd00::1", "[127.0.0.1]", "[fe80::1%eth0]", "[::1"):
+        _invalid(
+            PortMapping,
+            host_ip=host_ip,
+            host_port="8080",
+            container_port="80",
+        )
+
+
 def test_ulimit_soft_hard_relationships():
     assert Ulimit(name="nofile", soft=-1, hard=-1).soft == -1
     assert Ulimit(name="nofile", soft=0, hard=-1).hard == -1

@@ -488,12 +488,12 @@ export function paneTerminal(state) {
 export function paneAdvanced(state) {
   return `
   <section class="form-section">
-    ${sectionHead("wrench", "Argumentos extras", "Opções adicionais repassadas diretamente ao <code>docker create</code>, separadas por espaço e com suporte a aspas. Use apenas para opções que não têm campo próprio.")}
+    ${sectionHead("wrench", "Argumentos extras", "Opções adicionais repassadas ao <code>docker create</code>. Nesta versão, apenas <code>--add-host host:ip</code> é aceito (ex.: <code>--add-host api.local:10.0.0.5</code>). Separe múltiplos pares por espaço.")}
     <div class="field full">
       <label>Argumentos extras <span class="optional">opcional</span></label>
-      ${argsTextarea(state, "spec.extra_args", 3, "ex.: --hostname app --label ambiente=dev")}
+      ${argsTextarea(state, "spec.extra_args", 3, "ex.: --add-host api.local:10.0.0.5")}
       <div class="field-error"></div>
-      <div class="hint">Atenção: argumentos extras são inseridos antes do nome da imagem e podem sobrescrever opções configuradas acima.</div>
+      <div class="hint">Use <code>--add-host host:ip</code> ou <code>--add-host=host:ip</code>; repita a opção para vários hosts. Para adicionar hosts, você também pode usar o campo <strong>Hosts extras</strong> na aba Rede. Valores não podem conter espaços.</div>
     </div>
   </section>
   <section class="form-section">

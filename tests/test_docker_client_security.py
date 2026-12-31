@@ -1051,6 +1051,63 @@ def test_overview_rejects_non_dict_info(monkeypatch, caplog, info_raw):
     assert "Resposta inesperada" in caplog.text
 
 
+def test_container_exists_missing_is_quiet_and_errors_propagate(monkeypatch, caplog):
+    client = DockerClient(binary="docker")
+    calls = []
+
+    def missing(args, **kwargs):
+        calls.append((list(args), kwargs))
+        return RunResult(1, "", "error: no such object: python")
+
+    monkeypatch.setattr(client, "_run", missing)
+    caplog.set_level(logging.WARNING, logger="dockpilot.docker")
+    assert client.container_exists("python") is False
+    assert calls == [(["inspect", "python"], {"timeout": 20, "check": False})]
+    assert "Docker retornou código" not in caplog.text
+
+    def found(args, **kwargs):
+        return RunResult(0, json.dumps([{"Id": "abc"}]), "")
+
+    monkeypatch.setattr(client, "_run", found)
+    assert client.container_exists("python") is True
+
+    def daemon_down(args, **kwargs):
+        return RunResult(
+            1,
+            "",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.",
+        )
+
+    monkeypatch.setattr(client, "_run", daemon_down)
+    with pytest.raises(DockerError) as excinfo:
+        client.container_exists("python")
+    assert excinfo.value.status_code == 503
+
+
+@pytest.mark.parametrize("payload", ["[]", "{}", "null", '"texto"', "123"])
+def test_container_exists_rc0_empty_or_non_list_payload_is_false(monkeypatch, payload):
+    client = DockerClient(binary="docker")
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, **kw: RunResult(0, payload, ""),
+    )
+    assert client.container_exists("python") is False
+
+
+@pytest.mark.parametrize("payload", ["not-json", "[123]", "[null]", '["texto"]', "[[]]"])
+def test_container_exists_rc0_invalid_payload_still_raises_502(monkeypatch, payload):
+    client = DockerClient(binary="docker")
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, **kw: RunResult(0, payload, ""),
+    )
+    with pytest.raises(DockerError) as excinfo:
+        client.container_exists("python")
+    assert excinfo.value.status_code == 502
+
+
 def test_inspect_container_and_image_reject_non_dict_entries(monkeypatch):
     client = DockerClient(binary="docker")
     for payload in ([123], ["texto"], [None], [[]]):

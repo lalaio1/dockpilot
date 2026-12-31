@@ -543,6 +543,21 @@ def test_build_stream_validation_happens_before_streaming(tmp_path):
             assert resp.headers["content-type"].startswith("application/json")
 
 
+def test_build_frontend_whitespace_contract():
+    images_js = _read("static/js/pages/images.js")
+
+    assert "hasPythonWhitespace," in images_js
+    assert "hasPythonWhitespace(form.tag)" in images_js
+    assert "hasPythonWhitespace(host)" in images_js
+    assert "hasPythonWhitespace(ref)" in images_js
+    assert "/\\s/.test(form.tag)" not in images_js
+    assert "/\\s/.test(host)" not in images_js
+    assert "/\\s/.test(ref)" not in images_js
+    assert "/[\\x00-\\x1f\\x7f]/.test(form.tag)" in images_js
+    assert "/[\\x00-\\x1f\\x7f]/.test(host)" in images_js
+    assert "/[\\x00-\\x1f\\x7f]/.test(ref)" in images_js
+
+
 def test_build_frontend_contracts():
     images_js = _read("static/js/pages/images.js")
     api_js = _read("static/js/api.js")

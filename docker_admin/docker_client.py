@@ -683,11 +683,10 @@ class DockerClient:
         items.sort(key=lambda c: (order.get(c["state"], 9), c["name"].lower()))
         return items
 
-    def inspect_container(self, name: str) -> dict[str, Any]:
-        name = _ensure_name(name, "Nome do container")
-        proc = self._run(["inspect", name], timeout=20)
+    @staticmethod
+    def _parse_container_inspect(raw: str) -> dict[str, Any]:
         try:
-            data = json.loads(proc.stdout)
+            data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise DockerError("Resposta inválida do Docker ao inspecionar o container.", status_code=502) from exc
         if not isinstance(data, list) or not data:
@@ -698,14 +697,27 @@ class DockerClient:
             )
         return data[0]
 
+    def inspect_container(self, name: str) -> dict[str, Any]:
+        name = _ensure_name(name, "Nome do container")
+        proc = self._run(["inspect", name], timeout=20)
+        return self._parse_container_inspect(proc.stdout)
+
     def container_exists(self, name: str) -> bool:
+        name = _ensure_name(name, "Nome do container")
+        proc = self._run(["inspect", name], timeout=20, check=False)
+        if proc.returncode != 0:
+            raw = proc.stderr or proc.stdout
+            error = _translate_error(raw, proc.returncode)
+            if error.status_code == 404:
+                return False
+            raise error
         try:
-            self.inspect_container(name)
-            return True
+            self._parse_container_inspect(proc.stdout)
         except DockerError as exc:
             if exc.status_code == 404:
                 return False
             raise
+        return True
 
     def container_action(self, name: str, action: str) -> str:
         name = _ensure_name(name, "Nome do container")
@@ -833,7 +845,8 @@ class DockerClient:
                     "Não foi possível identificar o container a recriar.",
                     status_code=502,
                 )
-            backup = f"{old_name}-dockpilot-old-{uuid.uuid4().hex[:8]}"
+            backup_suffix = f"-dockpilot-old-{uuid.uuid4().hex[:8]}"
+            backup = f"{old_name[: 128 - len(backup_suffix)]}{backup_suffix}"
             self.rename_container(old_name, backup)
             new_id: str | None = None
             try:

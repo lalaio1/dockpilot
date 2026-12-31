@@ -50,9 +50,38 @@ _TIMEOUT_DELETE = 120.0
 _FORBIDDEN_ARCHIVE_ROOTS = ("/proc", "/sys", "/dev")
 
 
-_LIST_SCRIPT = r'''
+_PATH_GUARD_SCRIPT = r'''
+_guard_parent() {
+  _g_path=$1
+  case "$_g_path" in
+    /|''|.|..) return 29 ;;
+    /*) ;;
+    *) return 32 ;;
+  esac
+  case "$_g_path" in
+    *//*|*/../*|*/..|*/./*|*/. ) return 32 ;;
+  esac
+  _g_dir=${_g_path%/*}
+  [ -n "$_g_dir" ] || _g_dir=/
+  _g_rest=${_g_dir#/}
+  _g_cur=
+  while [ -n "$_g_rest" ]; do
+    _g_comp=${_g_rest%%/*}
+    if [ "$_g_rest" = "$_g_comp" ]; then _g_rest=; else _g_rest=${_g_rest#*/}; fi
+    if [ -z "$_g_comp" ] || [ "$_g_comp" = "." ] || [ "$_g_comp" = ".." ]; then return 32; fi
+    if [ -z "$_g_cur" ]; then _g_cur=/$_g_comp; else _g_cur=$_g_cur/$_g_comp; fi
+    if [ -L "$_g_cur" ]; then return 19; fi
+  done
+  return 0
+}
+'''
+
+_LIST_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 d=$1
 limit=$2
+if [ "$d" != "/" ]; then
+  _guard_parent "$d" || exit $?
+fi
 if [ -L "$d" ]; then exit 19; fi
 if [ ! -e "$d" ]; then exit 17; fi
 if [ ! -d "$d" ]; then exit 23; fi
@@ -89,8 +118,11 @@ for p in "$base"/* "$base"/.[!.]* "$base"/..?*; do
 done
 '''
 
-_STAT_SCRIPT = r'''
+_STAT_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 p=$1
+if [ "$p" != "/" ]; then
+  _guard_parent "$p" || exit $?
+fi
 if [ -L "$p" ]; then exit 19; fi
 if [ ! -e "$p" ]; then exit 17; fi
 if [ -d "$p" ]; then
@@ -111,9 +143,12 @@ case "$mtime" in ''|*[!0-9]*) mtime=0;; esac
 printf '%s\000%s\000%s\000' "$t" "$size" "$mtime"
 '''
 
-_PREVIEW_SCRIPT = r'''
+_PREVIEW_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 p=$1
 limit=$2
+if [ "$p" != "/" ]; then
+  _guard_parent "$p" || exit $?
+fi
 if [ -L "$p" ]; then exit 19; fi
 if [ ! -e "$p" ]; then exit 17; fi
 if [ -d "$p" ]; then exit 20; fi
@@ -128,8 +163,11 @@ printf 'OK\000%s\000%s\000' "$size" "$mtime"
 head -c "$((limit + 1))" "$p" 2>/dev/null || exit 22
 '''
 
-_CAT_SCRIPT = r'''
+_CAT_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 p=$1
+if [ "$p" != "/" ]; then
+  _guard_parent "$p" || exit $?
+fi
 if [ -L "$p" ]; then exit 19; fi
 if [ ! -e "$p" ]; then exit 17; fi
 if [ ! -f "$p" ]; then exit 21; fi
@@ -137,10 +175,13 @@ if [ ! -r "$p" ]; then exit 18; fi
 exec cat "$p"
 '''
 
-_WALK_SCRIPT = r'''
+_WALK_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 root=$1
 maxdepth=$2
 maxentries=$3
+if [ "$root" != "/" ]; then
+  _guard_parent "$root" || exit $?
+fi
 count=0
 list_dir() {
   local d rel depth base p name r lt mtime size
@@ -191,10 +232,13 @@ list_dir "$root" "" 1
 exit 0
 '''
 
-_WRITE_SCRIPT = r'''
+_WRITE_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 p=$1
 expected=$2
 tmpname=$3
+if [ "$p" != "/" ]; then
+  _guard_parent "$p" || exit $?
+fi
 case "$p" in
   */*) d=${p%/*}; [ -n "$d" ] || d=/ ;;
   *) exit 26 ;;
@@ -226,12 +270,15 @@ case "$mtime" in ''|*[!0-9]*) mtime=0;; esac
 printf 'OK\000%s\000%s\000' "$actual" "$mtime"
 '''
 
-_UPLOAD_SCRIPT = r'''
+_UPLOAD_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 d=$1
 f=$2
 expected=$3
 overwrite=$4
 tmpname=$5
+if [ "$d" != "/" ]; then
+  _guard_parent "$d" || exit $?
+fi
 if [ -L "$d" ]; then exit 19; fi
 if [ ! -e "$d" ]; then exit 17; fi
 if [ ! -d "$d" ]; then exit 23; fi
@@ -264,32 +311,6 @@ trap - 0 1 2 15 2>/dev/null || true
 printf 'OK\000'
 '''
 
-
-_PATH_GUARD_SCRIPT = r'''
-_guard_parent() {
-  _g_path=$1
-  case "$_g_path" in
-    /|''|.|..) return 29 ;;
-    /*) ;;
-    *) return 32 ;;
-  esac
-  case "$_g_path" in
-    *//*|*/../*|*/..|*/./*|*/. ) return 32 ;;
-  esac
-  _g_dir=${_g_path%/*}
-  [ -n "$_g_dir" ] || _g_dir=/
-  _g_rest=${_g_dir#/}
-  _g_cur=
-  while [ -n "$_g_rest" ]; do
-    _g_comp=${_g_rest%%/*}
-    if [ "$_g_rest" = "$_g_comp" ]; then _g_rest=; else _g_rest=${_g_rest#*/}; fi
-    if [ -z "$_g_comp" ] || [ "$_g_comp" = "." ] || [ "$_g_comp" = ".." ]; then return 32; fi
-    if [ -z "$_g_cur" ]; then _g_cur=/$_g_comp; else _g_cur=$_g_cur/$_g_comp; fi
-    if [ -L "$_g_cur" ]; then return 19; fi
-  done
-  return 0
-}
-'''
 
 _CREATE_SCRIPT = _PATH_GUARD_SCRIPT + r'''
 p=$1

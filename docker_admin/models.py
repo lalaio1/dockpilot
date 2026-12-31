@@ -14,6 +14,7 @@ DURATION_RE = re.compile(r"^(?:\d+(?:ns|us|µs|μs|ms|s|m|h))+$")
 VOLUME_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 TMPFS_OPTION_RE = re.compile(r"^[A-Za-z0-9_.%+-]+(?:=[A-Za-z0-9_.%+-]+)?$")
 IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 PLATFORM_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}){1,2}$"
 )
@@ -274,8 +275,19 @@ class PortMapping(StrictModel):
         text = _clean_text(v)
         if not text:
             return ""
+        if text.startswith("[") and text.endswith("]"):
+            inner = text[1:-1]
+            if "%" in inner:
+                raise ValueError("IP de origem inválido (use IPv4 ou IPv6 entre colchetes, ex.: [::1]).")
+            try:
+                addr = ipaddress.ip_address(inner)
+            except ValueError as exc:
+                raise ValueError("IP de origem inválido (use IPv4 ou IPv6 entre colchetes, ex.: [::1]).") from exc
+            if addr.version != 6:
+                raise ValueError("IP de origem inválido (use IPv4 ou IPv6 entre colchetes, ex.: [::1]).")
+            return f"[{addr.compressed}]"
         if not IPV4_RE.match(text):
-            raise ValueError("IP de origem inválido (use IPv4, ex.: 127.0.0.1).")
+            raise ValueError("IP de origem inválido (use IPv4 ou IPv6 entre colchetes, ex.: [::1]).")
         return _validate_ip(text, "IP de origem")
 
     @field_validator("host_port", mode="before")
@@ -306,7 +318,7 @@ class VolumeMount(StrictModel):
     @classmethod
     def _strip_path(cls, v: Any) -> str:
         text = _clean_text(v)
-        if len(text) > MAX_PATH or _has_control(text) or any(ch in text for ch in ":\x00"):
+        if len(text) > MAX_PATH or _has_control(text):
             raise ValueError("Caminho inválido.")
         return text
 
@@ -345,10 +357,17 @@ class VolumeMount(StrictModel):
         if self.type == "bind":
             if not self.source:
                 raise ValueError("Volumes do tipo bind precisam de um caminho de origem no host.")
-            if not self.source.startswith("/"):
+            if self.source.startswith("/"):
+                if ":" in self.source:
+                    raise ValueError(f"Origem de bind inválida: {self.source!r}")
+            elif WIN_DRIVE_RE.match(self.source):
+                rest = self.source[3:]
+                if ":" in rest or any(
+                    part == ".." for part in re.split(r"[\\/]+", rest)
+                ):
+                    raise ValueError(f"Origem de bind inválida: {self.source!r}")
+            else:
                 raise ValueError(f"O caminho de origem do bind deve ser absoluto: {self.source!r}")
-            if ":" in self.source:
-                raise ValueError(f"Origem de bind inválida: {self.source!r}")
         if self.type == "volume" and self.source and not VOLUME_NAME_RE.match(self.source):
             raise ValueError(
                 f"Nome de volume inválido: {self.source!r}. Use letras, números, '_', '.' ou '-' (até 128)."

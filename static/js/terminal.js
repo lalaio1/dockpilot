@@ -165,39 +165,6 @@ export function openTerminal(name, options = {}) {
   /* xterm                                                               */
   /* ------------------------------------------------------------------ */
   const settings = appState.settings || {};
-  terminal = new window.Terminal({
-    cursorBlink: true,
-    cursorStyle: "bar",
-    fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-    fontSize: clampNumber(settings.terminal_font_size, 10, 24, 14),
-    lineHeight: 1.2,
-    letterSpacing: 0,
-    scrollback: clampNumber(settings.terminal_scrollback, 500, 100000, 5000),
-    theme: THEME,
-    allowProposedApi: true,
-    convertEol: false,
-  });
-  fitAddon = new window.FitAddon.FitAddon();
-  terminal.loadAddon(fitAddon);
-  // O xterm.js injeta elementos <style> dinamicamente (tema/dimensões).
-  // Aplica o nonce CSP da página apenas durante a criação desses estilos.
-  const cspNonce = document.querySelector('meta[name="csp-nonce"]')?.content || "";
-  const originalCreateElement = document.createElement;
-  if (cspNonce) {
-    document.createElement = function (tagName, options) {
-      const el = originalCreateElement.call(document, tagName, options);
-      if (String(tagName).toLowerCase() === "style") {
-        el.nonce = cspNonce;
-      }
-      return el;
-    };
-  }
-  try {
-    terminal.open(hostEl);
-  } finally {
-    if (cspNonce) document.createElement = originalCreateElement;
-  }
-
   const fit = () => {
     if (closed || !fitAddon) return;
     try {
@@ -205,39 +172,74 @@ export function openTerminal(name, options = {}) {
     } catch { /* ignore */ }
   };
 
-  terminal.onData((data) => {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "input", data }));
+  try {
+    terminal = new window.Terminal({
+      cursorBlink: true,
+      cursorStyle: "bar",
+      fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      fontSize: clampNumber(settings.terminal_font_size, 10, 24, 14),
+      lineHeight: 1.2,
+      letterSpacing: 0,
+      scrollback: clampNumber(settings.terminal_scrollback, 500, 100000, 5000),
+      theme: THEME,
+      allowProposedApi: true,
+      convertEol: false,
+    });
+    if (typeof window.FitAddon?.FitAddon === "function") {
+      fitAddon = new window.FitAddon.FitAddon();
+      terminal.loadAddon(fitAddon);
     }
-  });
-  terminal.onResize(({ cols, rows }) => {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "resize", cols, rows }));
+    // O xterm.js injeta elementos <style> dinamicamente (tema/dimensões).
+    // Aplica o nonce CSP da página apenas durante a criação desses estilos.
+    const cspNonce = document.querySelector('meta[name="csp-nonce"]')?.content || "";
+    const originalCreateElement = document.createElement;
+    if (cspNonce) {
+      document.createElement = function (tagName, options) {
+        const el = originalCreateElement.call(document, tagName, options);
+        if (String(tagName).toLowerCase() === "style") {
+          el.nonce = cspNonce;
+        }
+        return el;
+      };
     }
-  });
-  terminal.attachCustomKeyEventHandler((event) => {
-    if (event.type !== "keydown") return true;
-    const mod = event.ctrlKey && event.shiftKey;
-    if (mod && event.code === "KeyC") {
-      const selection = terminal.getSelection();
-      if (selection) copyText(selection).then(() => toast("Seleção copiada.", "success", { duration: 1600 })).catch(() => {});
-      return false;
+    try {
+      terminal.open(hostEl);
+    } finally {
+      if (cspNonce) document.createElement = originalCreateElement;
     }
-    if (mod && event.code === "KeyV") {
-      if (navigator.clipboard?.readText) {
-        navigator.clipboard.readText().then((text) => {
-          if (text && socket && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: "input", data: text }));
-          }
-        }).catch(() => toast("Permissão para colar negada pelo navegador.", "warning"));
-      }
-      return false;
-    }
-    return true;
-  });
 
-  resizeObserver = new ResizeObserver(debounce(() => fit(), 80));
-  resizeObserver.observe(hostEl);
+    terminal.onData((data) => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "input", data }));
+      }
+    });
+    terminal.onResize(({ cols, rows }) => {
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "resize", cols, rows }));
+      }
+    });
+    terminal.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
+      const mod = event.ctrlKey && event.shiftKey;
+      if (mod && event.code === "KeyC") {
+        const selection = terminal.getSelection();
+        if (selection) copyText(selection).then(() => toast("Seleção copiada.", "success", { duration: 1600 })).catch(() => {});
+        return false;
+      }
+      return true;
+    });
+
+    resizeObserver = new ResizeObserver(debounce(() => fit(), 80));
+    resizeObserver.observe(hostEl);
+  } catch {
+    closed = true;
+    try { terminal?.dispose(); } catch { /* ignore */ }
+    try { resizeObserver?.disconnect(); } catch { /* ignore */ }
+    overlay.remove();
+    unlockScroll();
+    toast("Não foi possível iniciar o terminal.", "error");
+    return;
+  }
 
   /* ------------------------------------------------------------------ */
   /* Status / painel                                                     */

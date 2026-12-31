@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 
 import pytest
 from fastapi.testclient import TestClient
 
+from docker_admin import config
 from docker_admin.api import system
 from docker_admin.auth import (
     LoginRateLimiter,
@@ -34,6 +36,15 @@ def isolated_settings(tmp_path, monkeypatch):
     store = SettingsStore(tmp_path / "settings.json")
     monkeypatch.setattr(system, "settings_store", store)
     return store
+
+
+@pytest.fixture
+def isolated_audit(tmp_path, monkeypatch):
+    audit_path = tmp_path / "audit.jsonl"
+    store = SettingsStore(tmp_path / "settings.json")
+    monkeypatch.setattr(system, "settings_store", store)
+    monkeypatch.setattr(config, "AUDIT_FILE", audit_path)
+    return audit_path
 
 
 def test_security_headers_and_hsts_only_under_https(clean_auth_env):
@@ -296,7 +307,7 @@ def test_login_body_limit_enforced_even_chunked(clean_auth_env, caplog):
         assert chunked.status_code == 400
         assert chunked.json()["detail"] == "Requisição inválida."
 
-        for _ in range(6):
+        for _ in range(2):
             huge = client.post(
                 "/api/auth/login",
                 content=b"a" * 9000,
@@ -312,6 +323,87 @@ def test_login_body_limit_enforced_even_chunked(clean_auth_env, caplog):
         assert good.status_code == 303
         assert good.headers["location"] == "/"
         assert "dockpilot_session=" in good.headers["set-cookie"]
+
+
+def test_login_invalid_body_requests_are_rate_limited_and_audit_deduplicated(
+    clean_auth_env, isolated_audit
+):
+    clean_auth_env.setenv("DOCKPILOT_AUTH", "ana:senha")
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        for _ in range(5):
+            invalid = client.post(
+                "/api/auth/login",
+                content=b"a" * 9000,
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+            assert invalid.status_code == 400
+            assert invalid.json()["detail"] == "Requisição inválida."
+
+        blocked = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            follow_redirects=False,
+        )
+        assert blocked.status_code == 429
+        assert int(blocked.headers["retry-after"]) >= 1
+        assert "set-cookie" not in blocked.headers
+
+    entries = [
+        json.loads(line)
+        for line in isolated_audit.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [(entry["action"], entry["reason"]) for entry in entries] == [
+        ("auth.login.failed", "invalid_request"),
+        ("auth.login.blocked", "rate_limited"),
+    ]
+    assert entries[0]["status"] == 400
+    assert entries[1]["status"] == 429
+
+
+def test_login_invalid_chunked_body_counts_toward_rate_limit(clean_auth_env, isolated_audit):
+    clean_auth_env.setenv("DOCKPILOT_AUTH", "ana:senha")
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        def chunks():
+            yield b"a" * 5000
+            yield b"b" * 5000
+
+        for _ in range(5):
+            invalid = client.post(
+                "/api/auth/login",
+                content=chunks(),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            )
+            assert invalid.status_code == 400
+        blocked = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            follow_redirects=False,
+        )
+        assert blocked.status_code == 429
+    assert len(app.state.login_limiter._global) >= 5
+
+
+def test_login_rate_limit_is_reset_after_success_with_single_invalid_body(clean_auth_env, isolated_audit):
+    clean_auth_env.setenv("DOCKPILOT_AUTH", "ana:senha")
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        invalid = client.post(
+            "/api/auth/login",
+            content=b"a" * 9000,
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+        assert invalid.status_code == 400
+        good = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            follow_redirects=False,
+        )
+        assert good.status_code == 303
+        assert "dockpilot_session=" in good.headers["set-cookie"]
+    assert app.state.login_limiter._failures == {}
 
 
 def test_login_rate_limit_returns_429_with_retry_after(clean_auth_env, caplog):
@@ -368,6 +460,64 @@ def test_login_rate_limiter_window_and_global_limit():
     blocked, wait = global_limiter.is_blocked("nova-chave", now=10)
     assert blocked is True and wait == 290
     assert global_limiter.is_blocked("nova-chave", now=301) == (False, 0)
+
+
+def test_login_rate_limiter_bounds_distinct_keys_and_prunes_expired():
+    limiter = LoginRateLimiter(
+        max_attempts=2,
+        window=300,
+        global_max_attempts=100,
+        max_keys=16,
+        sweep_interval=4,
+    )
+    for index in range(1000):
+        limiter.record_failure(f"k{index}", now=0)
+    assert len(limiter._failures) <= 16
+
+    for index in range(4):
+        limiter.record_failure(f"novo{index}", now=1000)
+    assert len(limiter._failures) == 4
+    assert all(key.startswith("novo") for key in limiter._failures)
+
+
+def test_login_rate_limiter_keeps_active_key_block_semantics_after_eviction():
+    limiter = LoginRateLimiter(
+        max_attempts=2,
+        window=300,
+        global_max_attempts=100,
+        max_keys=2,
+        sweep_interval=256,
+    )
+    limiter.record_failure("a", now=0)
+    limiter.record_failure("a", now=1)
+    limiter.record_failure("b", now=2)
+    limiter.record_failure("b", now=3)
+    assert limiter.is_blocked("b", now=4)[0] is True
+
+    limiter.record_failure("c", now=5)
+    assert set(limiter._failures) == {"b", "c"}
+    assert limiter.is_blocked("a", now=6) == (False, 0)
+    blocked, wait = limiter.is_blocked("b", now=6)
+    assert blocked is True
+    assert wait > 0
+
+
+def test_login_rate_limiter_expired_entries_are_swept_periodically():
+    limiter = LoginRateLimiter(
+        max_attempts=1,
+        window=10,
+        global_max_attempts=100,
+        max_keys=64,
+        sweep_interval=2,
+    )
+    limiter.record_failure("old-a", now=0)
+    limiter.record_failure("old-b", now=0)
+    assert set(limiter._failures) == {"old-a", "old-b"}
+
+    limiter.record_failure("new-a", now=100)
+    assert "new-a" in limiter._failures
+    limiter.retry_after("sonda", now=100)
+    assert set(limiter._failures) == {"new-a"}
 
 
 def test_client_key_only_trusts_cf_header_from_loopback(clean_auth_env):

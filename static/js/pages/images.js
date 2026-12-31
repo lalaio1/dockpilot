@@ -30,6 +30,7 @@ import {
   SECRET_MASK,
   splitLines,
   formatDate,
+  hasPythonWhitespace,
 } from "../utils.js";
 
 /* --------------------------------------------------------------------------
@@ -1991,7 +1992,7 @@ export async function imagesPage(ctx) {
       if (
         form.tag.length > 512
         || form.tag.startsWith("-")
-        || /\s/.test(form.tag)
+        || hasPythonWhitespace(form.tag)
         || /[\x00-\x1f\x7f]/.test(form.tag)
       ) {
         return { error: "Referência de imagem inválida (sem espaços).", focus: tagInput };
@@ -2046,7 +2047,7 @@ export async function imagesPage(ctx) {
           host.length > 512
           || host.startsWith("-")
           || !host.includes(":")
-          || /\s/.test(host)
+          || hasPythonWhitespace(host)
           || /[\x00-\x1f\x7f]/.test(host)
         ) {
           return {
@@ -2064,7 +2065,7 @@ export async function imagesPage(ctx) {
         if (
           ref.length > 512
           || ref.startsWith("-")
-          || /\s/.test(ref)
+          || hasPythonWhitespace(ref)
           || /[\x00-\x1f\x7f]/.test(ref)
         ) {
           return {

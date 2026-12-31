@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import csv
+import io
+import ipaddress
+import re
 import shlex
 from typing import Any
 
-from .models import ContainerSpec
+from .models import ContainerSpec, PortMapping, VolumeMount
 
 
 def build_create_args(spec: ContainerSpec, *, name_override: str | None = None) -> list[str]:
@@ -236,6 +240,118 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
+def _normalize_inspect_host_ip(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if ":" not in text and "[" not in text:
+        return text
+    inner = text[1:-1] if text.startswith("[") and text.endswith("]") else text
+    if "%" in inner:
+        return None
+    try:
+        addr = ipaddress.ip_address(inner)
+    except ValueError:
+        return None
+    if addr.version != 6:
+        return None
+    return f"[{addr.compressed}]"
+
+
+_GPU_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+_GPU_ID_RE = re.compile(r"^[A-Za-z0-9_.:+-]+$")
+
+
+def _gpus_from_device_requests(requests: Any) -> str:
+    if not isinstance(requests, list) or len(requests) != 1:
+        return ""
+    req = requests[0]
+    if not isinstance(req, dict):
+        return ""
+    options = req.get("Options")
+    if options is not None and not isinstance(options, dict):
+        return ""
+    if options:
+        return ""
+    capabilities = req.get("Capabilities")
+    if not isinstance(capabilities, list) or len(capabilities) != 1:
+        return ""
+    caps_raw = capabilities[0]
+    if not isinstance(caps_raw, list) or not caps_raw:
+        return ""
+    caps: list[str] = []
+    for item in caps_raw:
+        if not isinstance(item, str) or not item or not _GPU_TOKEN_RE.match(item):
+            return ""
+        caps.append(item)
+    caps_lower = [item.lower() for item in caps]
+    if "gpu" not in caps_lower:
+        return ""
+    driver_raw = req.get("Driver")
+    if driver_raw is None:
+        driver = ""
+    elif isinstance(driver_raw, str):
+        driver = driver_raw
+    else:
+        return ""
+    if driver and not _GPU_TOKEN_RE.match(driver):
+        return ""
+    ids_raw = req.get("DeviceIDs")
+    if ids_raw is None:
+        device_ids: list[str] = []
+    elif isinstance(ids_raw, list):
+        device_ids = []
+        for item in ids_raw:
+            if not isinstance(item, str) or not item or not _GPU_ID_RE.match(item):
+                return ""
+            device_ids.append(item)
+    else:
+        return ""
+    count = _int_or_none(req.get("Count"))
+    if count is None:
+        count = 0
+    if count < -1:
+        return ""
+    if count == -1 and not device_ids and not driver and caps_lower == ["gpu"]:
+        return "all"
+    fields: list[str] = []
+    if driver:
+        fields.append(f"driver={driver}")
+    if count > 0:
+        fields.append(f"count={count}")
+    elif count == -1 and not device_ids:
+        fields.append("count=all")
+    if device_ids:
+        fields.append("device=" + ",".join(device_ids))
+    if caps_lower != ["gpu"]:
+        fields.append("capabilities=" + ",".join(caps))
+    if not fields:
+        return ""
+    out = io.StringIO()
+    csv.writer(out, lineterminator="").writerow(fields)
+    result = out.getvalue()
+    if not result or len(result) > 2048:
+        return ""
+    return result
+
+
+_SAFE_INSPECT_KEYS = (
+    "name", "image", "command", "entrypoint", "restart_policy",
+    "restart_max_retries", "auto_remove", "interactive", "tty", "start",
+    "user", "working_dir", "hostname", "domainname", "privileged",
+    "read_only", "init", "env", "labels", "ports", "publish_all",
+    "volumes", "network_mode", "networks", "dns", "dns_search",
+    "dns_opts", "extra_hosts", "cap_add", "cap_drop", "security_opt",
+    "devices", "group_add", "sysctls", "ulimits", "memory_mb",
+    "memory_swap_mb", "memory_reservation_mb", "cpus", "cpu_shares",
+    "cpuset_cpus", "pids_limit", "shm_size_mb", "oom_kill_disable",
+    "oom_score_adj", "stop_timeout", "stop_signal", "ipc_mode",
+    "pid_mode", "uts_mode", "userns_mode", "runtime", "gpus",
+    "cgroup_parent", "healthcheck", "no_healthcheck", "log_driver",
+    "log_opts",
+)
+
+
 def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> ContainerSpec:
     config = data.get("Config") or {}
     host = data.get("HostConfig") or {}
@@ -293,14 +409,21 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
         if proto not in ("tcp", "udp", "sctp"):
             proto = "tcp"
         for binding in bindings or []:
-            ports.append(
-                {
-                    "host_ip": str((binding or {}).get("HostIp") or ""),
-                    "host_port": str((binding or {}).get("HostPort") or ""),
-                    "container_port": port_number,
-                    "protocol": proto,
-                }
-            )
+            if not isinstance(binding, dict):
+                continue
+            host_ip = _normalize_inspect_host_ip(binding.get("HostIp"))
+            if host_ip is None:
+                continue
+            candidate = {
+                "host_ip": host_ip,
+                "host_port": str(binding.get("HostPort") or ""),
+                "container_port": port_number,
+                "protocol": proto,
+            }
+            try:
+                ports.append(PortMapping.model_validate(candidate).model_dump(mode="json"))
+            except Exception:
+                continue
 
     tmpfs_options_by_dest: dict[str, str] = {}
     for destination, options in (host.get("Tmpfs") or {}).items():
@@ -317,46 +440,49 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
             continue
         mtype = str(mount.get("Type") or "")
         destination = str(mount.get("Destination") or "")
+        candidate: dict[str, Any] | None = None
         if mtype == "bind":
-            volumes.append(
-                {
-                    "type": "bind",
-                    "source": str(mount.get("Source") or ""),
-                    "target": destination,
-                    "read_only": not bool(mount.get("RW", True)),
-                }
-            )
+            candidate = {
+                "type": "bind",
+                "source": str(mount.get("Source") or ""),
+                "target": destination,
+                "read_only": not bool(mount.get("RW", True)),
+            }
         elif mtype == "volume":
-            volumes.append(
-                {
-                    "type": "volume",
-                    "source": str(mount.get("Name") or ""),
-                    "target": destination,
-                    "read_only": not bool(mount.get("RW", True)),
-                }
-            )
+            candidate = {
+                "type": "volume",
+                "source": str(mount.get("Name") or ""),
+                "target": destination,
+                "read_only": not bool(mount.get("RW", True)),
+            }
         elif mtype == "tmpfs":
-            volumes.append(
-                {
-                    "type": "tmpfs",
-                    "source": "",
-                    "target": destination,
-                    "read_only": not bool(mount.get("RW", True)),
-                    "tmpfs_options": tmpfs_options_by_dest.get(destination, ""),
-                }
-            )
+            candidate = {
+                "type": "tmpfs",
+                "source": "",
+                "target": destination,
+                "read_only": not bool(mount.get("RW", True)),
+                "tmpfs_options": tmpfs_options_by_dest.get(destination, ""),
+            }
+        if candidate is None:
+            continue
+        try:
+            volumes.append(VolumeMount.model_validate(candidate).model_dump(mode="json"))
+        except Exception:
+            continue
 
     for destination, options in tmpfs_options_by_dest.items():
         if not any(v["type"] == "tmpfs" and v["target"] == destination for v in volumes):
-            volumes.append(
-                {
-                    "type": "tmpfs",
-                    "source": "",
-                    "target": destination,
-                    "read_only": False,
-                    "tmpfs_options": options,
-                }
-            )
+            candidate = {
+                "type": "tmpfs",
+                "source": "",
+                "target": destination,
+                "read_only": False,
+                "tmpfs_options": options,
+            }
+            try:
+                volumes.append(VolumeMount.model_validate(candidate).model_dump(mode="json"))
+            except Exception:
+                continue
 
     env = _env_list_to_dict(config.get("Env"))
     labels = {str(k): str(v) for k, v in (config.get("Labels") or {}).items()}
@@ -525,6 +651,7 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
         "uts_mode": str(host.get("UTSMode") or ""),
         "userns_mode": str(host.get("UsernsMode") or ""),
         "runtime": runtime,
+        "gpus": _gpus_from_device_requests(host.get("DeviceRequests") or []),
         "cgroup_parent": str(host.get("CgroupParent") or ""),
         "healthcheck": healthcheck,
         "no_healthcheck": no_healthcheck,
@@ -535,25 +662,21 @@ def spec_from_inspect(data: dict[str, Any], *, name: str | None = None) -> Conta
     try:
         return ContainerSpec.model_validate(raw)
     except Exception:
-        safe_keys = [
-            "name", "image", "command", "entrypoint", "interactive", "tty", "start",
-            "restart_policy", "auto_remove", "env", "labels", "ports", "volumes",
-            "network_mode", "networks", "privileged", "read_only", "init", "user",
-            "working_dir", "hostname", "domainname", "publish_all", "dns",
-            "extra_hosts", "cap_add", "cap_drop", "security_opt", "devices",
-            "group_add", "sysctls", "ulimits", "memory_mb", "cpus", "pids_limit",
-            "shm_size_mb", "stop_timeout", "stop_signal", "healthcheck",
-            "no_healthcheck", "log_driver", "log_opts",
-        ]
+        base: dict[str, Any] = {"image": raw.get("image") or "scratch"}
+        try:
+            ContainerSpec.model_validate(base)
+        except Exception:
+            base = {"image": "scratch"}
         cleaned: dict[str, Any] = {}
-        for key in safe_keys:
+        for key in _SAFE_INSPECT_KEYS:
+            if key == "image" or key not in raw:
+                continue
             try:
-                ContainerSpec.model_validate({**{k: raw[k] for k in cleaned}, key: raw[key], "image": raw["image"] or "scratch"})
-                cleaned[key] = raw[key]
+                ContainerSpec.model_validate({**base, **cleaned, key: raw[key]})
             except Exception:
                 continue
-        cleaned.setdefault("image", raw["image"] or "scratch")
-        return ContainerSpec.model_validate(cleaned)
+            cleaned[key] = raw[key]
+        return ContainerSpec.model_validate({**base, **cleaned})
 
 
 def canonical_spec(spec: ContainerSpec) -> dict[str, Any]:

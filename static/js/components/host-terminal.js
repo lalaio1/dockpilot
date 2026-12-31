@@ -12,7 +12,7 @@ import {
   copyWithToast,
   showInlineAlert,
 } from "../ui.js";
-import { quoteArg, quoteArgPowerShell, joinArgsFor } from "../utils.js";
+import { quoteArg, quoteArgPowerShell, joinArgsFor, hasPythonWhitespace } from "../utils.js";
 
 const SHELL_OPTIONS = ["/bin/bash", "/bin/sh", "/bin/ash", "/bin/zsh"];
 
@@ -57,7 +57,7 @@ function validateShell(value) {
   const text = String(value || "").trim();
   if (!text) return "Informe o shell (ex.: /bin/bash).";
   if (!text.startsWith("/")) return "Use um caminho absoluto (ex.: /bin/bash).";
-  if (/\s/.test(text)) return "O shell não pode conter espaços.";
+  if (hasPythonWhitespace(text)) return "O shell não pode conter espaços.";
   return "";
 }
 

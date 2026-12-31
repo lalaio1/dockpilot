@@ -538,6 +538,7 @@ export async function containersPage(ctx) {
     pause: { verb: "pausar", done: "pausados", loading: "Pausando…" },
     unpause: { verb: "retomar", done: "retomados", loading: "Retomando…" },
   };
+  const BULK_CHUNK_SIZE = 64;
 
   async function runBulk(button, action) {
     const names = [...selected];
@@ -558,28 +559,65 @@ export async function containersPage(ctx) {
     setButtonLoading(button, true, label.loading);
     bulkEl.querySelectorAll("button").forEach((btn) => { btn.disabled = true; });
     showInlineAlert(alertEl, "");
+
+    const results = [];
+    let requestError = null;
     try {
-      const res = await api.containers.bulk(names, action);
-      const failed = Array.isArray(res.results) ? res.results.filter((r) => !r.ok) : [];
-      for (const item of res.results || []) {
-        if (item.ok) selected.delete(item.name);
+      for (let offset = 0; offset < names.length; offset += BULK_CHUNK_SIZE) {
+        const batch = names.slice(offset, offset + BULK_CHUNK_SIZE);
+        if (names.length > BULK_CHUNK_SIZE) {
+          setButtonLoading(button, true, `${label.loading} ${Math.min(offset, names.length)}/${names.length}`);
+        }
+        const res = await api.containers.bulk(batch, action);
+        const batchResults = Array.isArray(res?.results) ? res.results : [];
+        for (const item of batchResults) {
+          results.push(item);
+          if (item?.ok) selected.delete(item.name);
+        }
       }
-      toast(res.message || `${res.succeeded || 0} container(s) ${label.done}.`, res.failed ? "warning" : "success");
-      if (failed.length) {
-        const detail = failed.slice(0, 4).map((f) => `${f.name}: ${f.error || "falha"}`).join(" · ");
-        showInlineAlert(alertEl, `${res.failed} de ${res.total} ação(ões) falharam: ${detail}${failed.length > 4 ? " …" : ""}`, "warning", "Os demais containers foram processados normalmente.");
-      }
-      await ctx.refreshChrome();
-      await loadData(true);
     } catch (error) {
-      showInlineAlert(alertEl, error?.message || "Não foi possível executar a ação em lote.", "error", error?.hint || "");
-      toastApiError(error);
+      requestError = error;
+    }
+
+    if (requestError && !results.length) {
+      showInlineAlert(alertEl, requestError?.message || "Não foi possível executar a ação em lote.", "error", requestError?.hint || "");
+      toastApiError(requestError);
       if (button.isConnected) {
         button.innerHTML = originalHtml;
         setButtonLoading(button, false);
         renderBulkBar();
       }
+      return;
     }
+
+    const failed = results.filter((r) => !r.ok);
+    const succeeded = results.length - failed.length;
+    const failedDetail = failed.slice(0, 4).map((f) => `${f.name}: ${f.error || "falha"}`).join(" · ");
+    if (requestError) {
+      const unconfirmed = Math.max(0, names.length - results.length);
+      showInlineAlert(
+        alertEl,
+        `${succeeded} de ${names.length} container(s) confirmado(s) como processado(s); ${unconfirmed} sem confirmação. A requisição falhou após ${results.length} nome(s): ${requestError?.message || "erro desconhecido"}`,
+        "error",
+        `${requestError?.hint || ""}${failed.length ? ` ${failed.length} falha(s) por item: ${failedDetail}${failed.length > 4 ? " …" : ""}` : ""}`.trim(),
+      );
+      toast(`${results.length} de ${names.length} container(s) processado(s) antes da falha.`, "warning");
+    } else {
+      const message = failed.length === 0
+        ? `${results.length} container(s) processado(s) com sucesso.`
+        : `${succeeded} de ${results.length} container(s) processado(s); ${failed.length} falhou(ram).`;
+      toast(message, failed.length ? "warning" : "success");
+      if (failed.length) {
+        showInlineAlert(
+          alertEl,
+          `${failed.length} de ${results.length} ação(ões) falharam: ${failedDetail}${failed.length > 4 ? " …" : ""}`,
+          "warning",
+          "Os demais containers foram processados normalmente.",
+        );
+      }
+    }
+    await ctx.refreshChrome();
+    await loadData(true);
   }
 
   /* ---------------------------------------------------------------------- */

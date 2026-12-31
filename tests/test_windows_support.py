@@ -3944,7 +3944,10 @@ def test_windows_frontend_quoting_and_host_terminal_scripts_are_consistent():
     host = (PROJECT_ROOT / "static/js/components/host-terminal.js").read_text(
         encoding="utf-8"
     )
-    assert 'import { quoteArg, quoteArgPowerShell, joinArgsFor } from "../utils.js";' in host
+    assert (
+        'import { quoteArg, quoteArgPowerShell, joinArgsFor, hasPythonWhitespace } from "../utils.js";'
+        in host
+    )
     assert "function buildInvocation(tokens, platform) {" in host
     assert "const joined = joinArgsFor(tokens, platform);" in host
     assert 'quoteArgPowerShell(tokens[0]).startsWith("\'")' in host

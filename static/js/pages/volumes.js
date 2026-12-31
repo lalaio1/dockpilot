@@ -276,9 +276,10 @@ export async function volumesPage(ctx) {
             </div>
             <div class="field">
               <label for="vol-driver">Driver</label>
-              <input id="vol-driver" class="input mono" value="local" list="vol-driver-list" autocomplete="off" spellcheck="false">
-              <datalist id="vol-driver-list"><option value="local"></option></datalist>
-              <div class="hint">Normalmente <code>local</code>; use plugins instalados quando necessário.</div>
+              <select id="vol-driver" class="select mono" disabled aria-describedby="vol-driver-hint">
+                <option value="local" selected>local</option>
+              </select>
+              <div class="hint" id="vol-driver-hint">Nesta versão, o DockPilot cria volumes apenas com o driver <code>local</code>.</div>
             </div>
             <div class="field full">
               <label for="vol-labels">Labels <span class="optional">CHAVE=VALOR por linha</span></label>

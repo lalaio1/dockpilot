@@ -336,6 +336,231 @@ def test_spec_from_inspect_normalizes_device_permissions():
     assert device_values == spec.devices
 
 
+def test_spec_from_inspect_preserves_windows_bind_and_other_mounts():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {"NetworkMode": ""},
+        "Mounts": [
+            {"Type": "bind", "Source": "C:\\data", "Destination": "/data", "RW": True},
+            {"Type": "bind", "Source": "C:/dados", "Destination": "/dados", "RW": False},
+            {"Type": "volume", "Name": "dados", "Destination": "/d", "RW": True},
+        ],
+    }
+    spec = spec_from_inspect(inspect)
+    assert [(v.type, v.source, v.target) for v in spec.volumes] == [
+        ("bind", "C:\\data", "/data"),
+        ("bind", "C:/dados", "/dados"),
+        ("volume", "dados", "/d"),
+    ]
+    args = build_create_args(spec)
+    assert "-v" in args
+    pairs = [(args[i], args[i + 1]) for i in range(len(args) - 1) if args[i] == "-v"]
+    assert ("-v", "C:\\data:/data") in pairs
+    assert ("-v", "C:/dados:/dados:ro") in pairs
+    assert ("-v", "dados:/d") in pairs
+
+
+def test_spec_from_inspect_discards_only_invalid_mount():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {"NetworkMode": ""},
+        "Mounts": [
+            {"Type": "bind", "Source": "relative/path", "Destination": "/ruim", "RW": True},
+            {"Type": "bind", "Source": "/host", "Destination": "/bom", "RW": True},
+        ],
+    }
+    spec = spec_from_inspect(inspect)
+    assert [(v.type, v.source, v.target) for v in spec.volumes] == [
+        ("bind", "/host", "/bom"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("host_ip", "expected"),
+    [
+        ("::", "[::]"),
+        ("::1", "[::1]"),
+        ("fd00::0001", "[fd00::1]"),
+    ],
+)
+def test_spec_from_inspect_preserves_ipv6_port_bindings(host_ip, expected):
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "PortBindings": {
+                "80/tcp": [{"HostIp": host_ip, "HostPort": "8080"}],
+            }
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert len(spec.ports) == 1
+    assert spec.ports[0].host_ip == expected
+    args = build_create_args(spec)
+    assert f"-p {expected}:8080:80/tcp" in " ".join(args)
+
+
+def test_spec_from_inspect_mixed_ports_discards_only_invalid_binding():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "PortBindings": {
+                "80/tcp": [
+                    {"HostIp": "127.0.0.1", "HostPort": "8080"},
+                    {"HostIp": "::1", "HostPort": "8443"},
+                    {"HostIp": "nao-e-ip", "HostPort": "9000"},
+                    {"HostIp": "127.0.0.1", "HostPort": "99999"},
+                ],
+            }
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert [(p.host_ip, p.host_port) for p in spec.ports] == [
+        ("127.0.0.1", "8080"),
+        ("[::1]", "8443"),
+    ]
+
+
+def test_spec_from_inspect_fallback_preserves_ipv6_and_scalar_fields():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "PortBindings": {
+                "80/tcp": [{"HostIp": "::1", "HostPort": "8080"}],
+            },
+            "Memory": 512 * 1024 * 1024,
+            "MemorySwap": 2 * 1024 * 1024 * 1024,
+            "CpuShares": 512,
+            "OomScoreAdj": 5000,
+            "OomKillDisable": True,
+            "IpcMode": "host",
+            "PidMode": "host",
+            "Runtime": "runsc",
+            "CgroupParent": "docker.slice",
+            "DnsSearch": ["example.com"],
+            "DnsOptions": ["ndots:2"],
+            "RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 3},
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.ports[0].host_ip == "[::1]"
+    assert spec.memory_mb == 512
+    assert spec.memory_swap_mb == 2048
+    assert spec.cpu_shares == 512
+    assert spec.oom_score_adj is None
+    assert spec.oom_kill_disable is True
+    assert spec.ipc_mode == "host"
+    assert spec.pid_mode == "host"
+    assert spec.runtime == "runsc"
+    assert spec.cgroup_parent == "docker.slice"
+    assert spec.dns_search == ["example.com"]
+    assert spec.dns_opts == ["ndots:2"]
+    assert spec.restart_policy == "on-failure"
+    assert spec.restart_max_retries == 3
+
+
+def test_spec_from_inspect_gpu_all():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "DeviceRequests": [
+                {
+                    "Driver": "",
+                    "Count": -1,
+                    "DeviceIDs": None,
+                    "Capabilities": [["gpu"]],
+                    "Options": {},
+                }
+            ]
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.gpus == "all"
+    args = build_create_args(spec)
+    assert args[args.index("--gpus") + 1] == "all"
+
+
+def test_spec_from_inspect_gpu_device_ids_quotes_multiple():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "DeviceRequests": [
+                {"Count": 0, "DeviceIDs": ["0", "1"], "Capabilities": [["gpu"]]}
+            ]
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.gpus == '"device=0,1"'
+    args = build_create_args(spec)
+    assert args[args.index("--gpus") + 1] == '"device=0,1"'
+
+    inspect["HostConfig"]["DeviceRequests"] = [
+        {"Count": 0, "DeviceIDs": ["2"], "Capabilities": [["gpu"]]}
+    ]
+    spec = spec_from_inspect(inspect)
+    assert spec.gpus == "device=2"
+
+
+def test_spec_from_inspect_gpu_driver_count_and_capabilities():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "DeviceRequests": [
+                {"Driver": "nvidia", "Count": 2, "Capabilities": [["gpu"]]}
+            ]
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.gpus == "driver=nvidia,count=2"
+
+    inspect["HostConfig"]["DeviceRequests"] = [
+        {"Count": 0, "Capabilities": [["gpu", "utility"]]}
+    ]
+    spec = spec_from_inspect(inspect)
+    assert spec.gpus == '"capabilities=gpu,utility"'
+
+
+def test_spec_from_inspect_gpu_unsupported_shapes_are_not_invented():
+    base = {"Id": "abcdef1234567890", "Config": {"Image": "alpine"}}
+    cases = [
+        [
+            {"Count": -1, "Capabilities": [["gpu"]]},
+            {"Count": -1, "Capabilities": [["gpu"]]},
+        ],
+        [{"Count": -1, "Capabilities": [["gpu"]], "Options": {"virtualization": "1"}}],
+        [{"Count": -1, "Capabilities": [["compute"]]}],
+        [{"Count": -1, "Capabilities": [["gpu"], ["utility"]]}],
+        [{"Count": -1, "Capabilities": [["gpu"]], "Driver": "nvidia,bad"}],
+    ]
+    for requests in cases:
+        spec = spec_from_inspect(
+            {**base, "HostConfig": {"DeviceRequests": requests}}
+        )
+        assert spec.gpus == ""
+        assert "--gpus" not in build_create_args(spec)
+
+
+def test_spec_from_inspect_gpu_preserved_when_other_field_fails():
+    inspect = {
+        "Id": "abcdef1234567890",
+        "Config": {"Image": "alpine"},
+        "HostConfig": {
+            "DeviceRequests": [{"Count": -1, "Capabilities": [["gpu"]]}],
+            "OomScoreAdj": 5000,
+        },
+    }
+    spec = spec_from_inspect(inspect)
+    assert spec.oom_score_adj is None
+    assert spec.gpus == "all"
+
+
 def test_spec_from_inspect_cpu_precision_and_builder_format():
     inspect = {
         "Id": "abcdef1234567890",

@@ -1,7 +1,7 @@
 import pytest
 
 from docker_admin.docker_client import DockerClient, DockerError
-from docker_admin.models import ContainerSpec
+from docker_admin.models import ContainerSpec, NAME_RE
 
 
 def _make_client(monkeypatch):
@@ -115,6 +115,45 @@ def test_recreate_rollback_restarts_old_running_container_by_id(monkeypatch):
         ["start", "old-id"],
     ]
     assert all(kwargs["check"] is False for _, kwargs in calls)
+
+
+@pytest.mark.parametrize("length", [105, 106, 128])
+def test_recreate_long_container_name_uses_valid_backup(monkeypatch, length):
+    old_name = "a" * length
+    client, calls, owners, renamed = _make_client(monkeypatch)
+    owners.clear()
+    owners[old_name] = "old-id"
+    created = []
+    monkeypatch.setattr(
+        client,
+        "create_container",
+        lambda spec, name_override=None: (created.append(name_override), "new-id")[1],
+    )
+
+    new_id = client.recreate_container(
+        old_name, ContainerSpec(image="nginx:alpine", start=False), was_running=False
+    )
+
+    assert new_id == "new-id"
+    assert created == [old_name]
+    backup = renamed[0][1]
+    assert len(backup) <= 128
+    assert NAME_RE.match(backup)
+    assert backup.startswith(old_name[:105] + "-dockpilot-old-")
+    assert [args for args, _ in calls] == [["rm", "-f", "old-id"]]
+
+
+def test_recreate_short_container_name_keeps_backup_format(monkeypatch):
+    client, _, _, renamed = _make_client(monkeypatch)
+    monkeypatch.setattr(client, "create_container", lambda spec, name_override=None: "new-id")
+
+    client.recreate_container(
+        "app", ContainerSpec(image="nginx:alpine", start=False), was_running=False
+    )
+
+    backup = renamed[0][1]
+    assert backup.startswith("app-dockpilot-old-")
+    assert len(backup) == len("app-dockpilot-old-") + 8
 
 
 def test_recreate_rollback_refuses_to_rename_foreign_backup(monkeypatch):

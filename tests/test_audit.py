@@ -583,6 +583,61 @@ def test_describe_action_file_mutations_and_image_streams():
     assert describe_action("POST", "/api/images/build") == ("image.build", "images")
 
 
+def test_audit_blocked_cache_has_hard_bound_with_recent_keys(isolated, monkeypatch):
+    from docker_admin import main as main_module
+
+    app = create_app()
+    for index in range(2000):
+        assert main_module._should_audit_blocked(app, f"k{index}", "rate_limited") is True
+    cache = app.state.audit_blocked_cache
+    assert len(cache) == main_module._AUDIT_BLOCKED_CACHE_MAX == 512
+    assert ("k1999", "rate_limited") in cache
+    assert main_module._should_audit_blocked(app, "k1999", "rate_limited") is False
+    assert main_module._should_audit_blocked(app, "k0", "rate_limited") is True
+    assert len(cache) == 512
+
+
+def test_audit_blocked_cache_prunes_expired_before_cap(isolated, monkeypatch):
+    from docker_admin import main as main_module
+
+    app = create_app()
+    now = {"value": 1000.0}
+    monkeypatch.setattr(main_module.time, "monotonic", lambda: now["value"])
+    for index in range(400):
+        assert main_module._should_audit_blocked(app, f"old{index}", "rate_limited") is True
+    assert len(app.state.audit_blocked_cache) == 400
+
+    now["value"] += 61
+    assert main_module._should_audit_blocked(app, "novo", "rate_limited") is True
+    cache = app.state.audit_blocked_cache
+    assert set(cache) == {("novo", "rate_limited")}
+    assert main_module._should_audit_blocked(app, "old0", "rate_limited") is True
+    assert set(cache) == {("novo", "rate_limited"), ("old0", "rate_limited")}
+
+
+def test_blocked_origin_audit_remains_throttled_after_cache_rework(isolated, monkeypatch):
+    store, audit_path = isolated
+    monkeypatch.setenv("DOCKPILOT_AUTH", "ana:senha")
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        for _ in range(2):
+            cross = client.post(
+                "/api/auth/login",
+                data={"usuario": "ana", "senha": "senha"},
+                headers={"origin": "https://evil.example"},
+                follow_redirects=False,
+            )
+            assert cross.status_code == 403
+
+    entries = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [entry["action"] for entry in entries] == ["auth.login.blocked"]
+    assert entries[0]["reason"] == "origin_not_allowed"
+
+
 def test_blocked_auth_audit_is_throttled_per_key_and_reason(isolated, monkeypatch):
     from docker_admin import main as main_module
 

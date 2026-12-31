@@ -24,6 +24,7 @@ import {
   parseCommandsInput,
   clone,
   safeInt,
+  hasPythonWhitespace,
 } from "../utils.js";
 import {
   TABS,
@@ -47,6 +48,55 @@ import {
 } from "./editor-templates.js";
 
 const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const MAX_EXTRA_ARGS = 64;
+const MAX_EXTRA_ARG_LENGTH = 512;
+const EXTRA_ARG_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const charLength = (text) => [...String(text ?? "")].length;
+
+// Espelha ContainerSpec._extra_args (docker_admin/models.py): apenas --add-host.
+function extraArgsProblem(tokens) {
+  if (!Array.isArray(tokens)) return "Argumentos extras inválidos.";
+  if (tokens.length > MAX_EXTRA_ARGS) return "Quantidade de argumentos extras excedida (máximo 64).";
+  for (const raw of tokens) {
+    const token = String(raw);
+    if (charLength(token) > MAX_EXTRA_ARG_LENGTH || EXTRA_ARG_CONTROL_RE.test(token)) {
+      return "Argumento extra inválido.";
+    }
+  }
+  let index = 0;
+  while (index < tokens.length) {
+    const token = String(tokens[index]);
+    let value;
+    if (token.startsWith("--add-host=")) {
+      value = token.slice("--add-host=".length);
+      index += 1;
+    } else if (token === "--add-host") {
+      if (index + 1 >= tokens.length) return "--add-host exige um valor host:ip.";
+      value = String(tokens[index + 1]);
+      index += 2;
+    } else {
+      const name = token.split("=")[0];
+      return `Argumento extra não permitido: ${name}. Apenas --add-host é aceito (use --add-host host:ip).`;
+    }
+    if (
+      !value
+      || charLength(value) > MAX_EXTRA_ARG_LENGTH
+      || EXTRA_ARG_CONTROL_RE.test(value)
+      || hasPythonWhitespace(value)
+      || !value.includes(":")
+    ) {
+      return `Valor inválido para --add-host: ${value} (use host:ip).`;
+    }
+  }
+  return "";
+}
+
+function setArgsFieldError(el, message = "") {
+  if (!el) return;
+  el.classList.toggle("input-invalid", Boolean(message));
+  const feedback = el.parentElement?.querySelector(".field-error");
+  if (feedback) feedback.textContent = message;
+}
 
 function specSignature(spec) {
   if (!spec || typeof spec !== "object") return JSON.stringify(spec);
@@ -448,7 +498,6 @@ export async function editorPage(ctx) {
 
     if (el.matches("[data-args]")) {
       const path = el.dataset.args;
-      const feedback = el.parentElement.querySelector(".field-error");
       try {
         const tokens = parseArgs(el.value);
         if (path === "spec.entrypoint" && tokens.length && state.spec.clear_entrypoint) {
@@ -456,12 +505,11 @@ export async function editorPage(ctx) {
           const cb = pageEl.querySelector('[data-bind="spec.clear_entrypoint"]');
           if (cb) cb.checked = false;
         }
-        el.classList.remove("input-invalid");
-        if (feedback) feedback.textContent = "";
+        const semantic = path === "spec.extra_args" ? extraArgsProblem(tokens) : "";
+        setArgsFieldError(el, semantic);
         setPath(state, path, tokens);
       } catch (error) {
-        el.classList.add("input-invalid");
-        if (feedback) feedback.textContent = error.message;
+        setArgsFieldError(el, error.message);
       }
       afterChange();
       return;
@@ -544,7 +592,7 @@ export async function editorPage(ctx) {
     const fail = (message, tab, focus = "") => ({ message, tab, focus });
 
     if (!s.image || !String(s.image).trim()) return fail("Informe a imagem do container.", "basic", "spec.image");
-    if (/\s/.test(s.image)) return fail("A referência da imagem não pode conter espaços.", "basic", "spec.image");
+    if (hasPythonWhitespace(s.image)) return fail("A referência da imagem não pode conter espaços.", "basic", "spec.image");
     if (s.name && !NAME_RE.test(s.name)) {
       return fail("Nome do container inválido. Use letras, números, '_', '.' ou '-', começando por letra ou número.", "basic", "spec.name");
     }
@@ -611,6 +659,8 @@ export async function editorPage(ctx) {
     if (state.terminal.working_dir && !state.terminal.working_dir.startsWith("/")) {
       return fail("O diretório inicial do terminal deve ser um caminho absoluto (ex.: /app).", "terminal", "terminal.working_dir");
     }
+    const extraProblem = extraArgsProblem(s.extra_args || []);
+    if (extraProblem) return fail(extraProblem, "advanced", "spec.extra_args");
     return null;
   }
 
@@ -635,7 +685,8 @@ export async function editorPage(ctx) {
 
   function focusFieldForError(message) {
     const text = String(message || "").toLowerCase();
-    if (text.includes("imagem") || text.includes("image")) switchTab("basic");
+    if (text.includes("argumento extra") || text.includes("extra_args") || text.includes("add-host")) switchTab("advanced");
+    else if (text.includes("imagem") || text.includes("image")) switchTab("basic");
     else if (text.includes("porta") || text.includes("port")) switchTab("ports");
     else if (text.includes("volume") || text.includes("mount")) switchTab("volumes");
     else if (text.includes("health")) switchTab("health");
@@ -741,6 +792,9 @@ export async function editorPage(ctx) {
       saving = false;
       if (error?.isValidation) {
         if (error.focusPath) focusField(error.focusPath);
+        if (error.focusPath === "spec.extra_args") {
+          setArgsFieldError(pageEl.querySelector('[data-args="spec.extra_args"]'), error.message);
+        }
         showInlineAlert(pageEl.querySelector(".js-editor-alert"), error.message, "warning");
         toast(error.message, "warning");
       } else {
