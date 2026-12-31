@@ -83,7 +83,8 @@ def test_token_signature_and_expiry():
     assert cfg.verify_token("abc.def") is False
     assert cfg.verify_token("1100.") is False
     assert cfg.verify_token(f"{fsid}.1101.{fsig}", now=1000) is False
-    assert cfg.verify_token(f"{fsid}.{fexp}.{fsig[:-1]}0", now=1000) is False
+    bad_sig = fsig[:-1] + ("0" if fsig[-1] != "0" else "1")
+    assert cfg.verify_token(f"{fsid}.{fexp}.{bad_sig}", now=1000) is False
     assert cfg.verify_token(fresh + "x", now=1000) is False
     assert cfg.verify_token(fresh + ".x", now=1000) is False
     assert cfg.verify_token(f"x{fsid}.{fexp}.{fsig}", now=1000) is False
