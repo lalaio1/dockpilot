@@ -6,10 +6,11 @@ from typing import Any
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
-from .. import config
+from .. import config, updates
 from ..audit import audit_log
 from ..docker_client import DockerError, _parse_size
 from ..models import AppSettings, CleanupPayload, RestorePayload
+from ..monitoring import enrich_stats
 from ..runtime import docker, profiles, settings_store
 
 router = APIRouter(prefix="/api/system", tags=["sistema"])
@@ -41,6 +42,11 @@ def overview() -> dict:
     data = docker.overview()
     data["app"] = {"name": config.APP_NAME, "version": config.APP_VERSION}
     return data
+
+
+@router.get("/update")
+def check_update(force: bool = Query(default=False)) -> dict[str, Any]:
+    return updates.get_update_status(force=force)
 
 
 @router.get("/settings", response_model=AppSettings)
@@ -78,6 +84,11 @@ def clear_audit() -> dict[str, Any]:
 @router.get("/stats")
 def system_stats() -> dict[str, Any]:
     containers = docker.stats()
+    try:
+        inventory = docker.list_containers()
+    except Exception:
+        inventory = []
+    containers = enrich_stats(containers, inventory)
     host = docker.host_resources()
     return {"timestamp": _now_iso(), "containers": containers, "host": host}
 

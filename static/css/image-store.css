@@ -728,6 +728,88 @@
 }
 
 /* --------------------------------------------------------------------------
+   Progresso em tempo real de pull/build (streaming SSE)
+   -------------------------------------------------------------------------- */
+.image-stream-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.image-stream-stack:not(:empty) {
+  margin-bottom: 14px;
+}
+
+.image-stream-panel {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(10, 10, 14, 0.72);
+  overflow: hidden;
+}
+
+.image-stream-stack .image-stream-panel {
+  margin-top: 0;
+}
+
+.image-stream-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.image-stream-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.image-stream-spinner {
+  flex: none;
+}
+
+.image-stream-label {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.image-stream-status {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.image-stream-cancel {
+  flex: none;
+}
+
+.image-stream-log {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  background: rgba(5, 5, 8, 0.55);
+  color: var(--text-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.image-stream-log:empty::before {
+  content: "Aguardando saída do Docker…";
+  color: var(--text-3);
+}
+
+/* --------------------------------------------------------------------------
    Responsividade
    -------------------------------------------------------------------------- */
 @media (max-width: 1080px) {

@@ -39,6 +39,23 @@ const NUMBER_FIELDS = {
 };
 
 const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
+const DEFAULT_UPDATE_URL = "https://github.com/lalaio1/dockpilot/releases";
+
+function safeUpdateUrl(url) {
+  try {
+    const parsed = new URL(String(url || ""), window.location.origin);
+    if (parsed.protocol === "https:" && (parsed.hostname === "github.com" || parsed.hostname === "www.github.com")) {
+      return parsed.href;
+    }
+  } catch { /* URL inválida — usa fallback */ }
+  return DEFAULT_UPDATE_URL;
+}
+
+function formatCheckedAt(value) {
+  const date = new Date(value || "");
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+}
 
 function clampInt(value, fallback, min, max) {
   const num = Number(value);
@@ -113,6 +130,11 @@ export async function settingsPage(ctx) {
   let auditLoading = false;
   let auditError = null;
   let auditRequestSeq = 0;
+  let updateInfo = appState.updateInfo || null;
+  let updateLoading = false;
+  let updateError = null;
+  let updateChecked = Boolean(updateInfo);
+  let updateRequestSeq = 0;
 
   function securityNoteHtml() {
     if (appState.authEnabled) {
@@ -255,9 +277,49 @@ export async function settingsPage(ctx) {
       </div>`;
   }
 
+  function updateStatusHtml() {
+    const status = updateInfo;
+    if (updateLoading) {
+      return `<div class="update-status-line"><span class="spinner"></span><span>Verificando atualizações…</span></div>`;
+    }
+    if (status?.enabled === false) {
+      return `<div class="update-status-line"><span class="update-status-dot"></span><span>Verificação automática desativada.</span></div>`;
+    }
+    if (status?.update_available && status.latest_version) {
+      const latest = String(status.latest_version).trim().replace(/^v/i, "");
+      const url = safeUpdateUrl(status.release_url);
+      const repo = typeof status.repo === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(status.repo) ? status.repo : "";
+      return `
+        <div class="update-status-line">
+          <span class="update-status-dot available"></span>
+          <span>Nova versão disponível:</span>
+          <span class="update-version-pill">v${esc(latest)}</span>
+        </div>
+        ${status.release_name ? `<div class="update-hint">${esc(status.release_name)}</div>` : ""}
+        <div class="update-links">
+          <a class="link" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Ver release no GitHub ${icon("external-link", 12)}</a>
+        </div>
+        ${status.notes ? `<details class="update-notes"><summary>Notas da versão</summary><div class="update-notes-body">${esc(status.notes)}</div></details>` : ""}
+        <div class="update-hint">Atualize com <code class="code-inline">dockpilot update</code>${repo ? ` ou acompanhe <a class="link" href="https://github.com/${esc(repo)}" target="_blank" rel="noopener noreferrer">${esc(repo)}</a>` : ""}.</div>`;
+    }
+    if (updateError) {
+      const message = updateError?.message || "Não foi possível verificar atualizações.";
+      return `<div class="update-status-line"><span class="update-status-dot error"></span><span>${esc(message)}</span></div>`;
+    }
+    if (status?.error && !status.checked) {
+      return `<div class="update-status-line"><span class="update-status-dot error"></span><span>${esc(status.error)}</span></div>`;
+    }
+    if (status?.checked) {
+      return `<div class="update-status-line"><span class="update-status-dot"></span><span>Você está usando a versão mais recente.</span></div>`;
+    }
+    return `<div class="update-status-line"><span class="update-status-dot"></span><span>Ainda não verificado.</span></div>`;
+  }
+
   function renderAbout() {
     const appInfo = overview?.app || {};
     const origin = window.location.origin;
+    const version = appInfo.version || updateInfo?.current_version || "—";
+    const checkedLabel = updateInfo?.checked_at ? formatCheckedAt(updateInfo.checked_at) : "";
     aboutEl.innerHTML = `
       <div class="settings-info-head">
         <div class="stat-icon purple">${icon("ship", 17)}</div>
@@ -268,12 +330,46 @@ export async function settingsPage(ctx) {
       </div>
       <div class="info-list" style="padding:10px 0 0">
         ${infoRows([
-          ["Versão", rawHtml(`<span class="mono">${esc(appInfo.version || "1.1.0")}</span>`)],
+          ["Versão", rawHtml(`<span class="mono">${esc(version)}</span>`)],
           ["Endereço local", rawHtml(`<span class="mono" style="font-size:11px">${esc(origin)}</span>`)],
           ["Documentação da API", rawHtml(`<a class="link" href="/api/docs" target="_blank" rel="noopener">/api/docs</a>`)],
           ["Status da API", rawHtml(`<a class="link" href="/api/system/health" target="_blank" rel="noopener">/api/system/health</a>`)],
         ])}
+      </div>
+      <div class="update-card">
+        <div class="update-card-head">
+          <div>
+            <div class="update-card-title">${icon("download", 14)} Atualizações</div>
+            <div class="update-card-sub">${checkedLabel ? `Última verificação: ${esc(checkedLabel)}` : "Consulta à API de releases do GitHub"}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="check-update"${updateLoading ? " disabled" : ""}>${icon("refresh-cw", 13)} <span>${updateLoading ? "Verificando…" : "Verificar"}</span></button>
+        </div>
+        <div class="update-card-body">${updateStatusHtml()}</div>
       </div>`;
+  }
+
+  async function refreshUpdateInfo({ force = false } = {}) {
+    if (destroyed) return null;
+    const seq = ++updateRequestSeq;
+    updateLoading = true;
+    updateError = null;
+    updateChecked = true;
+    renderAbout();
+    try {
+      const status = await api.system.update(force);
+      if (destroyed || seq !== updateRequestSeq || !ctx.isCurrent()) return null;
+      updateInfo = status;
+      updateLoading = false;
+      renderAbout();
+      window.dispatchEvent(new CustomEvent("dockpilot:update", { detail: status }));
+      return status;
+    } catch (error) {
+      if (destroyed || seq !== updateRequestSeq || !ctx.isCurrent()) return null;
+      updateLoading = false;
+      updateError = error;
+      renderAbout();
+      return null;
+    }
   }
 
   /* ---------------------------------------------------------------------- */
@@ -726,6 +822,7 @@ export async function settingsPage(ctx) {
       if (noteEl) noteEl.innerHTML = securityNoteHtml();
       renderEngine();
       renderAbout();
+      if (!updateChecked && !updateLoading) void refreshUpdateInfo();
 
       if (settingsRes.status === "rejected") {
         loading = false;
@@ -990,6 +1087,22 @@ export async function settingsPage(ctx) {
             setButtonLoading(actionEl, false);
           }
         }
+      } else if (actionEl.dataset.action === "check-update") {
+        setButtonLoading(actionEl, true, "Verificando…");
+        try {
+          const status = await refreshUpdateInfo({ force: true });
+          if (status?.enabled === false) {
+            toast("Verificação de atualizações desativada.", "info");
+          } else if (status?.update_available && status.latest_version) {
+            toast(`Nova versão v${String(status.latest_version).replace(/^v/i, "")} disponível.`, "success");
+          } else if (status?.error && !status.checked) {
+            toast(status.error, "warning");
+          } else if (status?.checked) {
+            toast("DockPilot está na versão mais recente.", "success");
+          }
+        } finally {
+          if (actionEl.isConnected) setButtonLoading(actionEl, false);
+        }
       } else if (actionEl.dataset.action === "backup-export") {
         setButtonLoading(actionEl, true, "Exportando…");
         try {
@@ -1085,6 +1198,7 @@ export async function settingsPage(ctx) {
       destroyed = true;
       requestSeq += 1;
       auditRequestSeq += 1;
+      updateRequestSeq += 1;
     },
   };
 }

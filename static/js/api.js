@@ -14,10 +14,35 @@ export class ApiError extends Error {
 }
 
 let redirectingToLogin = false;
+let activeAbortSignal = null;
+
+function abortError(message = "Operação cancelada.") {
+  if (typeof DOMException === "function") {
+    return new DOMException(message, "AbortError");
+  }
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
+}
+
+/* Executa uma chamada síncrona de helper que delega a request() usando um
+   AbortSignal temporário, sem alterar as assinaturas públicas dos helpers. */
+function withAbortSignal(signal, fn) {
+  if (!signal) return fn();
+  if (signal.aborted) return Promise.reject(abortError());
+  const previous = activeAbortSignal;
+  activeAbortSignal = signal;
+  try {
+    return fn();
+  } finally {
+    activeAbortSignal = previous;
+  }
+}
 
 async function request(path, { method = "GET", body, signal } = {}) {
   const headers = { Accept: "application/json" };
-  const init = { method, headers, signal };
+  const effectiveSignal = signal ?? activeAbortSignal;
+  const init = { method, headers, signal: effectiveSignal };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -150,14 +175,31 @@ async function downloadBlob(path, fallbackName, { method = "GET", body, headers 
   return meta;
 }
 
-async function streamSse(path, { signal, onEvent, headers = {} } = {}) {
+async function streamSse(path, {
+  method = "GET",
+  body,
+  signal,
+  onEvent,
+  onProgress,
+  onError,
+  onDone,
+  headers = {},
+} = {}) {
+  const requestHeaders = { Accept: "text/event-stream", ...headers };
+  const init = {
+    method,
+    headers: requestHeaders,
+    cache: "no-store",
+    signal,
+  };
+  if (body !== undefined) {
+    requestHeaders["Content-Type"] = "application/json";
+    init.body = typeof body === "string" ? body : JSON.stringify(body);
+  }
+
   let response;
   try {
-    response = await fetch(path, {
-      headers: { Accept: "text/event-stream", ...headers },
-      cache: "no-store",
-      signal,
-    });
+    response = await fetch(path, init);
   } catch (error) {
     if (error?.name === "AbortError") throw error;
     throw new ApiError("Não foi possível conectar ao servidor do DockPilot.", {
@@ -214,6 +256,9 @@ async function streamSse(path, { signal, onEvent, headers = {} } = {}) {
     dataLines = [];
     try {
       onEvent?.({ event: currentEvent, data });
+      if (currentEvent === "progress") onProgress?.(data);
+      else if (currentEvent === "error") onError?.(data);
+      else if (currentEvent === "done") onDone?.(data);
     } catch (error) {
       console.error("Erro ao processar evento do stream:", error);
     }
@@ -264,6 +309,52 @@ async function streamSse(path, { signal, onEvent, headers = {} } = {}) {
   return { status: response.status };
 }
 
+async function streamImageOperation(path, payload, { signal, onProgress, onEvent } = {}) {
+  let result = null;
+  let failure = null;
+  let progressSeen = false;
+  await streamSse(path, {
+    method: "POST",
+    body: payload,
+    signal,
+    onEvent: ({ event, data }) => {
+      if (event === "progress") {
+        const line = typeof data === "string"
+          ? data
+          : String(data?.line ?? data?.text ?? "");
+        const streamName = (data && typeof data === "object")
+          ? String(data.stream || "stdout")
+          : "stdout";
+        if (line.trim()) progressSeen = true;
+        if (line) onProgress?.({ line, stream: streamName, raw: data });
+      } else if (event === "done") {
+        result = data;
+      } else if (event === "error") {
+        failure = data;
+      }
+      onEvent?.({ event, data });
+    },
+  });
+  if (failure) {
+    const message = typeof failure === "string"
+      ? failure
+      : String(failure?.message || failure?.detail || "A operação não foi concluída.");
+    const error = new ApiError(message, {
+      status: 0,
+      hint: (failure && typeof failure === "object") ? (failure.hint || "") : "",
+      details: (failure && typeof failure === "object") ? (failure.details || "") : "",
+      data: failure,
+    });
+    error.progressSeen = progressSeen;
+    error.streamError = failure;
+    throw error;
+  }
+  if (!result) {
+    throw new ApiError("O stream terminou sem confirmação da operação.", { status: 0 });
+  }
+  return result;
+}
+
 const enc = encodeURIComponent;
 
 function qs(params = {}) {
@@ -278,6 +369,7 @@ function qs(params = {}) {
 export const api = {
   request,
   streamSse,
+  withAbortSignal,
 
   auth: {
     status: () => request("/api/auth/status"),
@@ -297,6 +389,7 @@ export const api = {
     audit: (limit = 200) => request(`/api/system/audit${qs({ limit })}`),
     clearAudit: () => request("/api/system/audit", { method: "DELETE" }),
     eventsStreamUrl: () => "/api/system/events/stream",
+    update: (force = false) => request(`/api/system/update${qs({ force })}`),
   },
 
   containers: {
@@ -351,6 +444,120 @@ export const api = {
       );
       return response.json();
     },
+    uploadFileWithProgress: (
+      name,
+      path,
+      filename,
+      file,
+      { overwrite = false, onProgress, signal } = {}
+    ) =>
+      new Promise((resolve, reject) => {
+        const abortError = () => {
+          if (typeof DOMException === "function") {
+            return new DOMException("Envio cancelado.", "AbortError");
+          }
+          const error = new Error("Envio cancelado.");
+          error.name = "AbortError";
+          return error;
+        };
+        if (signal?.aborted) {
+          reject(abortError());
+          return;
+        }
+        const xhr = new XMLHttpRequest();
+        let settled = false;
+        const cleanup = () => {
+          try { signal?.removeEventListener?.("abort", onAbortSignal); } catch { /* ignore */ }
+        };
+        const finishAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(abortError());
+        };
+        const onAbortSignal = () => {
+          try { xhr.abort(); } catch { /* ignore */ }
+          finishAbort();
+        };
+        xhr.open(
+          "POST",
+          `/api/containers/${enc(name)}/files/upload${qs({ path, filename, overwrite })}`
+        );
+        xhr.setRequestHeader("Accept", "application/json");
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.responseType = "text";
+        xhr.upload.onprogress = (event) => {
+          const loaded = Math.max(0, Number(event?.loaded) || 0);
+          const total = Math.max(
+            0,
+            Number(event?.total) || (Number.isFinite(file?.size) ? Number(file.size) : 0)
+          );
+          const percent = total > 0
+            ? Math.min(100, Math.max(0, Math.round((loaded / total) * 100)))
+            : 0;
+          onProgress?.({ loaded, total, percent });
+        };
+        xhr.onload = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          let data = null;
+          const text = xhr.responseText || "";
+          if (text) {
+            try { data = JSON.parse(text); } catch { data = null; }
+          }
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve(data);
+            return;
+          }
+          if (xhr.status === 401 && data?.auth_required && !redirectingToLogin) {
+            redirectingToLogin = true;
+            window.location.assign("/login");
+          }
+          let message = data?.detail;
+          if (!message) {
+            if (xhr.status === 404) message = "Recurso não encontrado.";
+            else if (xhr.status === 500) message = "Erro interno no servidor DockPilot.";
+            else message = `A requisição falhou (HTTP ${xhr.status}).`;
+          }
+          if (typeof message !== "string") message = JSON.stringify(message);
+          reject(new ApiError(message, {
+            status: xhr.status,
+            hint: data?.hint || "",
+            details: data?.docker_error || "",
+            data,
+          }));
+        };
+        xhr.onerror = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ApiError("Não foi possível conectar ao servidor do DockPilot.", {
+            status: 0,
+            hint: "Verifique se o aplicativo ainda está em execução e tente novamente.",
+          }));
+        };
+        xhr.onabort = () => {
+          finishAbort();
+        };
+        if (signal) signal.addEventListener("abort", onAbortSignal, { once: true });
+        try {
+          xhr.send(file);
+        } catch (error) {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ApiError(error?.message || "Não foi possível enviar o arquivo.", { status: 0 }));
+        }
+      }),
+    createEntry: (name, payload) =>
+      request(`/api/containers/${enc(name)}/files/create`, { method: "POST", body: payload }),
+    renameEntry: (name, payload) =>
+      request(`/api/containers/${enc(name)}/files/rename`, { method: "POST", body: payload }),
+    moveEntries: (name, payload) =>
+      request(`/api/containers/${enc(name)}/files/move`, { method: "POST", body: payload }),
+    deleteEntries: (name, payload) =>
+      request(`/api/containers/${enc(name)}/files/delete`, { method: "POST", body: payload }),
   },
 
   images: {
@@ -358,12 +565,16 @@ export const api = {
     store: (category = "", q = "") => request(`/api/images/store${qs({ category, q })}`),
     inspect: (reference) => request(`/api/images/inspect${qs({ reference })}`),
     pull: (payload) => request("/api/images/pull", { method: "POST", body: payload }),
+    pullStream: (payload, options = {}) =>
+      streamImageOperation("/api/images/pull/stream", payload, options),
     run: (payload) => request("/api/images/run", { method: "POST", body: payload }),
     remove: (reference, force = false) =>
       request(`/api/images/remove${qs({ reference })}`, { method: "POST", body: { force } }),
     prune: (all = false) => request("/api/images/prune", { method: "POST", body: { all } }),
     tag: (source, target) => request("/api/images/tag", { method: "POST", body: { source, target } }),
     build: (payload) => request("/api/images/build", { method: "POST", body: payload }),
+    buildStream: (payload, options = {}) =>
+      streamImageOperation("/api/images/build/stream", payload, options),
   },
 
   profiles: {

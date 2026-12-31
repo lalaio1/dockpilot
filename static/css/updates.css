@@ -1,0 +1,191 @@
+/* ==========================================================================
+   DockPilot — notificações de atualização e cartão de versão
+   ========================================================================== */
+
+.topbar-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid rgba(var(--accent-rgb), 0.42);
+  border-radius: 10px;
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent-3);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.topbar-update:hover {
+  border-color: rgba(var(--accent-rgb), 0.72);
+  background: rgba(var(--accent-rgb), 0.2);
+  color: var(--text);
+}
+
+.topbar-update:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.topbar-update > svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.sidebar-version {
+  gap: 8px;
+}
+
+.sidebar-version > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-version > span:last-child {
+  flex: none;
+}
+
+.update-card {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.update-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.update-card-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.update-card-title > svg {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+
+.update-card-sub {
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.update-card-body {
+  margin-top: 10px;
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.update-status-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.update-status-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.update-status-dot.available {
+  background: var(--green);
+  box-shadow: 0 0 0 3px rgba(var(--green-rgb), 0.14);
+}
+
+.update-status-dot.error {
+  background: var(--amber);
+}
+
+.update-version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.update-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.update-links a {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.update-hint {
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.update-notes {
+  margin-top: 8px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.update-notes summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.update-notes summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.update-notes-body {
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(5, 5, 6, 0.45);
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow: auto;
+}
+
+@media (max-width: 720px) {
+  .topbar-update {
+    padding: 0 9px;
+  }
+
+  .topbar-update span {
+    display: none;
+  }
+}

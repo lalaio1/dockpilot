@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 import traceback
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs
@@ -10,10 +11,11 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from . import config
 from .api import containers, files, images, profiles, resources, streams, system, terminal_ws
-from .audit import MUTATING_METHODS, record_request
+from .audit import MUTATING_METHODS, record_auth_event, record_request
 from .auth import (
     COOKIE_NAME,
     AuthMiddleware,
@@ -172,6 +174,105 @@ def _safe_ws_source(request: Request) -> str:
     return f" ws://{host} wss://{host}"
 
 
+def _load_audit_settings() -> tuple[bool, int]:
+    try:
+        audit_settings = system.settings_store.load()
+    except Exception as exc:
+        logger.warning(
+            "Não foi possível carregar configurações de auditoria (%s); usando padrões.",
+            type(exc).__name__,
+        )
+        return True, 1000
+    return bool(audit_settings.audit_enabled), int(audit_settings.audit_max_entries)
+
+
+def _request_remote(request: Request) -> str:
+    peer = request.client.host if request.client else None
+    return client_key(peer, request.headers.get("cf-connecting-ip"))
+
+
+def _audit_auth_event(
+    action: str,
+    request: Request,
+    *,
+    status: int,
+    outcome: str | None = None,
+    actor: str = "",
+    remote: str = "",
+    target: str = "",
+    reason: str = "",
+) -> None:
+    try:
+        enabled, max_entries = _load_audit_settings()
+        record_auth_event(
+            action,
+            request=request,
+            status=status,
+            outcome=outcome,
+            actor=actor,
+            remote=remote or _request_remote(request),
+            target=target,
+            reason=reason,
+            enabled=enabled,
+            max_entries=max_entries,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Falha ao registrar auditoria de autenticação (%s).",
+            type(exc).__name__,
+        )
+
+
+async def _audit_auth_event_async(
+    action: str,
+    request: Request,
+    *,
+    status: int,
+    outcome: str | None = None,
+    actor: str = "",
+    remote: str = "",
+    target: str = "",
+    reason: str = "",
+) -> None:
+    """Executa a gravação síncrona de auditoria fora do event loop."""
+    try:
+        await run_in_threadpool(
+            _audit_auth_event,
+            action,
+            request,
+            status=status,
+            outcome=outcome,
+            actor=actor,
+            remote=remote,
+            target=target,
+            reason=reason,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Falha ao registrar auditoria de autenticação (%s).",
+            type(exc).__name__,
+        )
+
+
+def _should_audit_blocked(app: FastAPI, key: str, reason: str, window: float = 60.0) -> bool:
+    """Evita amplificação de auditoria por tentativas bloqueadas repetidas."""
+    cache = getattr(app.state, "audit_blocked_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        app.state.audit_blocked_cache = cache
+    now = time.monotonic()
+    token = (key, reason)
+    last = cache.get(token)
+    if isinstance(last, (int, float)) and now - last < window:
+        return False
+    if len(cache) > 512:
+        for item_key, item_time in list(cache.items()):
+            if not isinstance(item_time, (int, float)) or now - item_time >= window:
+                cache.pop(item_key, None)
+    cache[token] = now
+    return True
+
+
 def _docs_html() -> str:
     return """<!doctype html>
 <html lang="pt-BR">
@@ -225,17 +326,11 @@ def create_app() -> FastAPI:
         path = request.url.path
         audit_enabled = True
         audit_max_entries = 1000
-        if method in MUTATING_METHODS and path.startswith("/api/"):
-            try:
-                audit_settings = system.settings_store.load()
-            except Exception as exc:
-                logger.warning(
-                    "Não foi possível carregar configurações de auditoria (%s); usando padrões.",
-                    type(exc).__name__,
-                )
-            else:
-                audit_enabled = bool(audit_settings.audit_enabled)
-                audit_max_entries = int(audit_settings.audit_max_entries)
+        should_audit = method in MUTATING_METHODS and path.startswith("/api/")
+        if should_audit:
+            audit_enabled, audit_max_entries = await run_in_threadpool(
+                _load_audit_settings
+            )
 
         def _write_audit(status_code: int) -> None:
             try:
@@ -246,12 +341,11 @@ def create_app() -> FastAPI:
                     actor = current_auth.user
                 else:
                     actor = ""
-                remote = request.client.host if request.client else ""
                 record_request(
                     request,
                     status=status_code,
                     actor=actor,
-                    remote=remote,
+                    remote=_request_remote(request),
                     enabled=audit_enabled,
                     max_entries=audit_max_entries,
                 )
@@ -275,11 +369,22 @@ def create_app() -> FastAPI:
                 response = JSONResponse(
                     {"detail": "Origem da requisição não permitida."}, status_code=403
                 )
+                if path == "/api/auth/login" and _should_audit_blocked(
+                    app, _request_remote(request), "origin_not_allowed"
+                ):
+                    await _audit_auth_event_async(
+                        "auth.login.blocked",
+                        request,
+                        status=403,
+                        outcome="error",
+                        reason="origin_not_allowed",
+                    )
         if response is None:
             try:
                 response = await call_next(request)
             except Exception:
-                _write_audit(500)
+                if should_audit:
+                    await run_in_threadpool(_write_audit, 500)
                 raise
         path = request.url.path
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -305,7 +410,8 @@ def create_app() -> FastAPI:
                 "Content-Security-Policy",
                 APP_CSP.format(extra_ws=ws_extra, nonce=nonce_part),
             )
-        _write_audit(response.status_code)
+        if should_audit:
+            await run_in_threadpool(_write_audit, response.status_code)
         return response
 
     @app.exception_handler(DockerError)
@@ -408,6 +514,15 @@ def create_app() -> FastAPI:
         blocked, wait = limiter.is_blocked(key)
         if blocked:
             logger.warning("Login bloqueado por excesso de tentativas (cliente %s).", key)
+            if _should_audit_blocked(app, key, "rate_limited"):
+                await _audit_auth_event_async(
+                    "auth.login.blocked",
+                    request,
+                    status=429,
+                    outcome="error",
+                    remote=key,
+                    reason="rate_limited",
+                )
             return JSONResponse(
                 {"detail": "Muitas tentativas de login. Tente novamente em breve."},
                 status_code=429,
@@ -418,15 +533,39 @@ def create_app() -> FastAPI:
         if content_length is not None:
             value = content_length.strip()
             if not value.isdigit() or int(value) > MAX_LOGIN_BODY:
+                await _audit_auth_event_async(
+                    "auth.login.failed",
+                    request,
+                    status=400,
+                    outcome="error",
+                    remote=key,
+                    reason="invalid_request",
+                )
                 return JSONResponse({"detail": "Requisição inválida."}, status_code=400)
 
         body = bytearray()
         try:
             async for chunk in request.stream():
                 if len(body) + len(chunk) > MAX_LOGIN_BODY:
+                    await _audit_auth_event_async(
+                        "auth.login.failed",
+                        request,
+                        status=400,
+                        outcome="error",
+                        remote=key,
+                        reason="invalid_request",
+                    )
                     return JSONResponse({"detail": "Requisição inválida."}, status_code=400)
                 body.extend(chunk)
         except Exception:
+            await _audit_auth_event_async(
+                "auth.login.failed",
+                request,
+                status=400,
+                outcome="error",
+                remote=key,
+                reason="invalid_request",
+            )
             return JSONResponse({"detail": "Requisição inválida."}, status_code=400)
 
         form = parse_qs(bytes(body).decode("utf-8", errors="replace"))
@@ -439,9 +578,28 @@ def create_app() -> FastAPI:
                 key,
                 user[:64],
             )
+            await _audit_auth_event_async(
+                "auth.login.failed",
+                request,
+                status=303,
+                outcome="error",
+                actor=user,
+                target=user,
+                remote=key,
+                reason="invalid_credentials",
+            )
             return RedirectResponse("/login?erro=1", status_code=303)
         limiter.reset(key)
         logger.info("Login bem-sucedido (cliente %s, usuário %r).", key, user[:64])
+        await _audit_auth_event_async(
+            "auth.login",
+            request,
+            status=303,
+            outcome="success",
+            actor=user,
+            target=user,
+            remote=key,
+        )
         response = RedirectResponse("/", status_code=303)
         response.set_cookie(
             COOKIE_NAME,
@@ -468,6 +626,15 @@ def create_app() -> FastAPI:
             )
         current.revoke_session(sid)
         logger.info("Sessão revogada no logout (sid %.8s…).", sid)
+        _audit_auth_event(
+            "auth.logout",
+            request,
+            status=303,
+            outcome="success",
+            actor=current.user,
+            target=current.user,
+            reason="revoked",
+        )
         response = RedirectResponse("/login", status_code=303)
         response.delete_cookie(
             COOKIE_NAME,

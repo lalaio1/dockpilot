@@ -2102,3 +2102,920 @@ def test_frontend_entry_points_buttons_and_api_helpers():
         ":focus-visible",
     ):
         assert selector in css, selector
+
+
+def test_create_entry_file_dir_and_validation(fake_docker, monkeypatch):
+    fake_docker.mkdir("/app")
+    dir_result = cf.create_entry("app", "/app//nova-pasta/", "dir")
+    assert dir_result["ok"] is True
+    assert dir_result["path"] == "/app/nova-pasta"
+    assert dir_result["parent"] == "/app"
+    assert dir_result["name"] == "nova-pasta"
+    assert dir_result["type"] == "dir"
+    assert dir_result["size"] == 0
+    assert dir_result["mtime"] > 0
+    assert "Diretório 'nova-pasta' criado" in dir_result["message"]
+    assert fake_docker.host_path("/app/nova-pasta").is_dir()
+
+    content = "olá\nmundo ç\n"
+    file_result = cf.create_entry("app", "/app/nova-pasta/nota.txt", "file", content)
+    assert file_result["ok"] is True
+    assert file_result["path"] == "/app/nova-pasta/nota.txt"
+    assert file_result["parent"] == "/app/nova-pasta"
+    assert file_result["name"] == "nota.txt"
+    assert file_result["type"] == "file"
+    assert file_result["size"] == len(content.encode("utf-8"))
+    assert file_result["mtime"] > 0
+    assert "Arquivo 'nota.txt' criado" in file_result["message"]
+    assert (
+        fake_docker.host_path("/app/nova-pasta/nota.txt").read_text(encoding="utf-8")
+        == content
+    )
+    leftovers = [
+        p.name
+        for p in fake_docker.host_path("/app/nova-pasta").iterdir()
+        if p.name.startswith(".dockpilot-create-")
+    ]
+    assert leftovers == []
+
+    empty_result = cf.create_entry("app", "/app/vazio.txt")
+    assert empty_result["type"] == "file"
+    assert empty_result["size"] == 0
+    assert fake_docker.host_path("/app/vazio.txt").read_bytes() == b""
+
+    fake_docker.write("/app/existente.txt", "original")
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/existente.txt", "file", "novo")
+    assert exc.value.status_code == 409
+    assert "Já existe" in exc.value.message
+    assert fake_docker.host_path("/app/existente.txt").read_text(encoding="utf-8") == "original"
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/nova-pasta", "dir")
+    assert exc.value.status_code == 409
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/ausente/x.txt", "file")
+    assert exc.value.status_code == 404
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/", "file")
+    assert exc.value.status_code == 400
+    assert "raiz" in exc.value.message
+
+    for bad in ("/app/../x.txt", "/../x.txt", "../x.txt", "relativo"):
+        with pytest.raises(DockerError) as exc:
+            cf.create_entry("app", bad, "file")
+        assert exc.value.status_code == 400, bad
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/a\\b.txt", "file")
+    assert exc.value.status_code == 400
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/" + "x" * 256, "file")
+    assert exc.value.status_code == 400
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/dir-com-conteudo", "dir", "x")
+    assert exc.value.status_code == 400
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/nulo.txt", "file", "a\x00b")
+    assert exc.value.status_code == 400
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/tipo.txt", "socket")
+    assert exc.value.status_code == 400
+
+    monkeypatch.setattr(cf, "MAX_WRITE_BYTES", 4)
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/grande.txt", "file", "12345")
+    assert exc.value.status_code == 413
+    assert "4 bytes" in exc.value.message
+    assert not fake_docker.host_path("/app/grande.txt").exists()
+
+    for name, status in (("stopped", 409), ("paused", 409), ("missing", 404)):
+        with pytest.raises(DockerError) as exc:
+            cf.create_entry(name, "/app/x.txt", "file")
+        assert exc.value.status_code == status, name
+
+
+def test_create_entry_rejects_symlinks_and_special_names(fake_docker):
+    fake_docker.mkdir("/app/real")
+    fake_docker.write("/app/real/base.txt", "base")
+    fake_docker.symlink("/app/linkdir", "real")
+    fake_docker.symlink("/app/linktarget", "real/base.txt")
+    fake_docker.symlink("/app/quebrado", "nao-existe")
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/linkdir/novo.txt", "file")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+    assert not fake_docker.host_path("/app/real/novo.txt").exists()
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/linktarget", "file")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.create_entry("app", "/app/quebrado", "file")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    weird_name = "-rf; touch PWNED_CREATE ç.txt"
+    weird_content = "$(touch PWNED_CREATE) `id`; echo oi\n"
+    marker = ROOT / "PWNED_CREATE"
+    marker2 = Path("/tmp/PWNED_CREATE")
+    try:
+        result = cf.create_entry("app", f"/app/{weird_name}", "file", weird_content)
+        assert result["name"] == weird_name
+        assert (
+            fake_docker.host_path(f"/app/{weird_name}").read_text(encoding="utf-8")
+            == weird_content
+        )
+        assert not marker.exists()
+        assert not marker2.exists()
+    finally:
+        marker.unlink(missing_ok=True)
+        marker2.unlink(missing_ok=True)
+
+
+def test_rename_entry_success_and_errors(fake_docker):
+    fake_docker.write("/app/arquivo.txt", "dados")
+    fake_docker.mkdir("/app/pasta/sub")
+    fake_docker.write("/app/pasta/sub/a.txt", "a")
+    real = fake_docker.mkdir("/app/real")
+    fake_docker.write("/app/real/x.txt", "x")
+    fake_docker.symlink("/app/linkdir", "real")
+    fake_docker.symlink("/app/linkorigem", "arquivo.txt")
+    fake_docker.symlink("/app/linkdestino", "arquivo.txt")
+
+    result = cf.rename_entry("app", "/app//arquivo.txt", "renomeado.txt")
+    assert result["ok"] is True
+    assert result["old_path"] == "/app/arquivo.txt"
+    assert result["new_path"] == "/app/renomeado.txt"
+    assert result["path"] == "/app/renomeado.txt"
+    assert result["name"] == "renomeado.txt"
+    assert result["type"] == "file"
+    assert result["size"] == 5
+    assert "renomeado para 'renomeado.txt'" in result["message"]
+    assert not fake_docker.host_path("/app/arquivo.txt").exists()
+    assert fake_docker.host_path("/app/renomeado.txt").read_text(encoding="utf-8") == "dados"
+
+    dir_result = cf.rename_entry("app", "/app/pasta", "pasta-nova")
+    assert dir_result["type"] == "dir"
+    assert fake_docker.host_path("/app/pasta-nova/sub/a.txt").read_text(encoding="utf-8") == "a"
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/app/renomeado.txt", "pasta-nova")
+    assert exc.value.status_code == 409
+    assert "Já existe" in exc.value.message
+    assert fake_docker.host_path("/app/renomeado.txt").read_text(encoding="utf-8") == "dados"
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/app/ausente.txt", "x.txt")
+    assert exc.value.status_code == 404
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/app/renomeado.txt", "renomeado.txt")
+    assert exc.value.status_code == 400
+
+    for bad_name in ("../fora", "a/b", "..", ""):
+        with pytest.raises(DockerError) as exc:
+            cf.rename_entry("app", "/app/renomeado.txt", bad_name)
+        assert exc.value.status_code == 400, repr(bad_name)
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/", "x")
+    assert exc.value.status_code == 400
+    assert "raiz" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/app/linkorigem", "outro.txt")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+    assert fake_docker.host_path("/app/renomeado.txt").exists()
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/app/renomeado.txt", "linkdestino")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+    assert fake_docker.host_path("/app/renomeado.txt").read_text(encoding="utf-8") == "dados"
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/app/linkdir/x.txt", "y.txt")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+    assert fake_docker.host_path("/app/real/x.txt").exists()
+    assert not fake_docker.host_path("/app/real/y.txt").exists()
+
+    with pytest.raises(DockerError) as exc:
+        cf.rename_entry("app", "/app/./renomeado.txt/../renomeado.txt", "z.txt")
+    assert exc.value.status_code == 400
+
+    for name, status in (("stopped", 409), ("missing", 404)):
+        with pytest.raises(DockerError) as exc:
+            cf.rename_entry(name, "/app/renomeado.txt", "z.txt")
+        assert exc.value.status_code == status, name
+
+
+def test_move_entries_single_multiple_and_errors(fake_docker):
+    fake_docker.write("/app/a.txt", "a")
+    fake_docker.write("/app/src/b.txt", "b")
+    fake_docker.mkdir("/app/src/sub")
+    fake_docker.write("/app/src/sub/c.txt", "c")
+    fake_docker.mkdir("/app/dest")
+
+    result = cf.move_entries(
+        "app", ["/app/a.txt", "/app/src/b.txt", "/app/src/sub"], "/app//dest/"
+    )
+    assert result["ok"] is True
+    assert result["destination"] == "/app/dest"
+    assert result["sources"] == ["/app/a.txt", "/app/src/b.txt", "/app/src/sub"]
+    assert result["count"] == 3
+    assert "3 itens movidos" in result["message"]
+    assert result["moved"] == [
+        {"from": "/app/a.txt", "to": "/app/dest/a.txt", "name": "a.txt"},
+        {"from": "/app/src/b.txt", "to": "/app/dest/b.txt", "name": "b.txt"},
+        {"from": "/app/src/sub", "to": "/app/dest/sub", "name": "sub"},
+    ]
+    assert fake_docker.host_path("/app/dest/a.txt").read_text(encoding="utf-8") == "a"
+    assert fake_docker.host_path("/app/dest/b.txt").read_text(encoding="utf-8") == "b"
+    assert fake_docker.host_path("/app/dest/sub/c.txt").read_text(encoding="utf-8") == "c"
+    assert not fake_docker.host_path("/app/a.txt").exists()
+    assert not fake_docker.host_path("/app/src/b.txt").exists()
+    assert not fake_docker.host_path("/app/src/sub").exists()
+
+    fake_docker.write("/app/root-move.txt", "r")
+    root_result = cf.move_entries("app", ["/app/root-move.txt"], "/")
+    assert root_result["destination"] == "/"
+    assert root_result["moved"][0]["to"] == "/root-move.txt"
+    assert fake_docker.host_path("/root-move.txt").read_text(encoding="utf-8") == "r"
+
+    fake_docker.write("/app/conflito.txt", "src")
+    fake_docker.write("/app/dest/conflito.txt", "dest")
+    fake_docker.write("/app/outro.txt", "outro")
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries(
+            "app", ["/app/conflito.txt", "/app/outro.txt"], "/app/dest"
+        )
+    assert exc.value.status_code == 409
+    assert "Já existe" in exc.value.message
+    assert fake_docker.host_path("/app/conflito.txt").read_text(encoding="utf-8") == "src"
+    assert fake_docker.host_path("/app/dest/conflito.txt").read_text(encoding="utf-8") == "dest"
+    assert fake_docker.host_path("/app/outro.txt").read_text(encoding="utf-8") == "outro"
+
+    fake_docker.write("/app/dup1/mesmo.txt", "um")
+    fake_docker.write("/app/dup2/mesmo.txt", "dois")
+    fake_docker.mkdir("/app/dupdest")
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/dup1/mesmo.txt", "/app/dup2/mesmo.txt"], "/app/dupdest")
+    assert exc.value.status_code == 409
+    assert fake_docker.host_path("/app/dup1/mesmo.txt").exists()
+    assert fake_docker.host_path("/app/dup2/mesmo.txt").exists()
+
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/dest"], "/app/ausente")
+    assert exc.value.status_code == 404
+
+    fake_docker.write("/app/nao-dir", "x")
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/dest/a.txt"], "/app/nao-dir")
+    assert exc.value.status_code == 400
+
+    fake_docker.mkdir("/app/self/sub")
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/self"], "/app/self/sub")
+    assert exc.value.status_code == 400
+    assert "dentro dele mesmo" in exc.value.message
+    assert fake_docker.host_path("/app/self").is_dir()
+
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/self"], "/app/self")
+    assert exc.value.status_code == 400
+
+    for bad in (["/"], ["/app/../etc"], ["relativo"], []):
+        with pytest.raises(DockerError) as exc:
+            cf.move_entries("app", bad, "/app/dest")
+        assert exc.value.status_code == 400, bad
+
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/dest/a.txt"], "/app/../dest")
+    assert exc.value.status_code == 400
+
+    pruned = cf.move_entries(
+        "app", ["/app/dest/sub", "/app/dest/sub/c.txt"], "/app/src"
+    )
+    assert pruned["ok"] is True
+    assert pruned["count"] == 1
+    assert pruned["sources"] == ["/app/dest/sub"]
+    assert not fake_docker.host_path("/app/dest/sub").exists()
+    assert fake_docker.host_path("/app/src/sub/c.txt").read_text(encoding="utf-8") == "c"
+
+    fake_docker.write("/app/real/x.txt", "x")
+    fake_docker.symlink("/app/linkdir", "real")
+    fake_docker.symlink("/app/linkfile", "real/x.txt")
+    fake_docker.mkdir("/app/alvo")
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/linkfile"], "/app/alvo")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/real/x.txt"], "/app/linkdir")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+
+    fake_docker.write("/app/alvo/x.txt", "alvo")
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/real/x.txt"], "/app/alvo")
+    assert exc.value.status_code == 409
+
+    for name, status in (("stopped", 409), ("missing", 404)):
+        with pytest.raises(DockerError) as exc:
+            cf.move_entries(name, ["/app/dest/a.txt"], "/app/dest")
+        assert exc.value.status_code == status, name
+
+
+def test_delete_entry_files_dirs_recursive_and_errors(fake_docker):
+    fake_docker.write("/app/um.txt", "um")
+    fake_docker.write("/app/dois.txt", "dois")
+    fake_docker.write("/app/fora.txt", "fora")
+    fake_docker.mkdir("/app/arvore/sub")
+    fake_docker.write("/app/arvore/a.txt", "a")
+    fake_docker.write("/app/arvore/.oculto", "h")
+    fake_docker.symlink("/app/arvore/link-fora", "../fora.txt")
+
+    single = cf.delete_entry("app", "/app//um.txt")
+    assert single["ok"] is True
+    assert single["paths"] == ["/app/um.txt"]
+    assert single["deleted"] == ["/app/um.txt"]
+    assert single["count"] == 1
+    assert "'um.txt' excluído" in single["message"]
+    assert not fake_docker.host_path("/app/um.txt").exists()
+
+    recursive = cf.delete_entry("app", ["/app/arvore", "/app/arvore/a.txt"])
+    assert recursive["count"] == 1
+    assert recursive["paths"] == ["/app/arvore"]
+    assert not fake_docker.host_path("/app/arvore").exists()
+    assert fake_docker.host_path("/app/fora.txt").read_text(encoding="utf-8") == "fora"
+
+    multi = cf.delete_entry("app", ["/app/dois.txt", "/app/fora.txt", "/app/dois.txt"])
+    assert multi["count"] == 2
+    assert set(multi["deleted"]) == {"/app/dois.txt", "/app/fora.txt"}
+    assert "2 itens excluídos" in multi["message"]
+    assert not fake_docker.host_path("/app/dois.txt").exists()
+    assert not fake_docker.host_path("/app/fora.txt").exists()
+
+    with pytest.raises(DockerError) as exc:
+        cf.delete_entry("app", "/app/ausente.txt")
+    assert exc.value.status_code == 404
+
+    fake_docker.write("/app/real/seguro.txt", "seguro")
+    fake_docker.symlink("/app/linkdir", "real")
+    fake_docker.symlink("/app/linkfile", "real/seguro.txt")
+
+    with pytest.raises(DockerError) as exc:
+        cf.delete_entry("app", "/app/linkfile")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+    assert fake_docker.host_path("/app/real/seguro.txt").exists()
+
+    with pytest.raises(DockerError) as exc:
+        cf.delete_entry("app", "/app/linkdir/seguro.txt")
+    assert exc.value.status_code == 400
+    assert "link simbólico" in exc.value.message
+    assert fake_docker.host_path("/app/real/seguro.txt").exists()
+
+    for bad in ("/", "/app/..", "/../etc/passwd", "/app/../x", "relativo"):
+        with pytest.raises(DockerError) as exc:
+            cf.delete_entry("app", bad)
+        assert exc.value.status_code == 400, bad
+
+    with pytest.raises(DockerError) as exc:
+        cf.delete_entry("app", [])
+    assert exc.value.status_code == 400
+
+    with pytest.raises(DockerError) as exc:
+        cf.delete_entry("app", 123)
+    assert exc.value.status_code == 400
+
+    for name, status in (("stopped", 409), ("paused", 409), ("missing", 404)):
+        with pytest.raises(DockerError) as exc:
+            cf.delete_entry(name, "/app/real/seguro.txt")
+        assert exc.value.status_code == status, name
+
+
+def test_delete_entry_selection_limit(fake_docker, monkeypatch):
+    monkeypatch.setattr(cf, "MAX_MUTATION_SELECTION", 2)
+    fake_docker.write("/app/a", "a")
+    with pytest.raises(DockerError) as exc:
+        cf.delete_entry("app", ["/app/a", "/app/b", "/app/c"])
+    assert exc.value.status_code == 400
+    assert "máximo 2" in exc.value.message
+    with pytest.raises(DockerError) as exc:
+        cf.move_entries("app", ["/app/a", "/app/b", "/app/c"], "/app")
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "fragment"),
+    [
+        (29, 400, "raiz do container"),
+        (30, 409, "Já existe um item"),
+        (31, 404, "não existe"),
+        (32, 400, "Destino ou entrada inválida"),
+        (33, 400, "dentro dele mesmo"),
+        (34, 403, "Sem permissão"),
+        (35, 500, "Não foi possível concluir"),
+        (36, 400, "Tipo de entrada"),
+    ],
+)
+def test_raise_exec_error_new_mutation_codes(code, status, fragment):
+    result = cf.ExecResult(code, b"", b"")
+    with pytest.raises(DockerError) as exc:
+        cf._raise_exec_error(result)
+    assert exc.value.status_code == status
+    assert fragment in exc.value.message
+    assert exc.value.hint is not None
+
+
+def test_new_file_mutation_payload_models_validate():
+    payload = files_api.CreateEntryPayload(
+        path="/app//dir/./novo.txt", type="file", content="abc"
+    )
+    assert payload.path == "/app/dir/novo.txt"
+    assert payload.type == "file"
+    assert payload.content == "abc"
+
+    dir_payload = files_api.CreateEntryPayload(path="/app/nova", type="dir")
+    assert dir_payload.type == "dir"
+    assert dir_payload.content == ""
+
+    for bad in (
+        {"path": "/", "type": "file"},
+        {"path": "/app/../x", "type": "file"},
+        {"path": "relativo", "type": "file"},
+        {"path": "/app/a\\b", "type": "file"},
+        {"path": "/app/" + "x" * 256, "type": "file"},
+        {"path": "/app/x", "type": "file", "content": "a\x00b"},
+        {"path": "/app/x", "type": "dir", "content": "x"},
+        {"path": "/app/x", "type": "socket"},
+    ):
+        with pytest.raises(ValidationError):
+            files_api.CreateEntryPayload(**bad)
+
+    rename = files_api.RenameEntryPayload(
+        path="/app//dir/arquivo.txt", new_name="outro.txt"
+    )
+    assert rename.path == "/app/dir/arquivo.txt"
+    assert rename.new_name == "outro.txt"
+    for bad in (
+        {"path": "/", "new_name": "x"},
+        {"path": "/app/../x", "new_name": "x"},
+        {"path": "relativo", "new_name": "x"},
+        {"path": "/app/x", "new_name": "../fora"},
+        {"path": "/app/x", "new_name": "a/b"},
+        {"path": "/app/x", "new_name": ".."},
+    ):
+        with pytest.raises(ValidationError):
+            files_api.RenameEntryPayload(**bad)
+
+    move = files_api.MoveEntriesPayload(
+        paths=["/app//a", "/app/a", "/app/b"],
+        destination="/app//dest",
+    )
+    assert move.paths == ["/app/a", "/app/b"]
+    assert move.destination == "/app/dest"
+    root_dest = files_api.MoveEntriesPayload(paths=["/app/a"], destination="/")
+    assert root_dest.destination == "/"
+
+    too_many = [f"/app/f{i}" for i in range(cf.MAX_MUTATION_SELECTION + 1)]
+    for bad in (
+        {"paths": [], "destination": "/app"},
+        {"paths": ["relativo"], "destination": "/app"},
+        {"paths": ["/"], "destination": "/app"},
+        {"paths": ["/app/../x"], "destination": "/app"},
+        {"paths": ["/app/a"], "destination": "../dest"},
+        {"paths": too_many, "destination": "/app"},
+    ):
+        with pytest.raises(ValidationError):
+            files_api.MoveEntriesPayload(**bad)
+
+    delete = files_api.DeleteEntriesPayload(paths=["/app//a", "/app/a", "/app/b"])
+    assert delete.paths == ["/app/a", "/app/b"]
+    for bad in (
+        {"paths": []},
+        {"paths": ["relativo"]},
+        {"paths": ["/"]},
+        {"paths": ["/app/../x"]},
+        {"paths": too_many},
+    ):
+        with pytest.raises(ValidationError):
+            files_api.DeleteEntriesPayload(**bad)
+
+
+def test_http_file_mutation_routes_success(client, fake_docker):
+    fake_docker.mkdir("/app")
+    created_dir = client.post(
+        "/api/containers/app/files/create",
+        json={"path": "/app/nova", "type": "dir"},
+    )
+    assert created_dir.status_code == 200
+    assert created_dir.json()["ok"] is True
+    assert created_dir.json()["type"] == "dir"
+    assert created_dir.json()["path"] == "/app/nova"
+    assert fake_docker.host_path("/app/nova").is_dir()
+
+    created_file = client.post(
+        "/api/containers/app/files/create",
+        json={"path": "/app/nova/nota.txt", "type": "file", "content": "conteúdo ç"},
+    )
+    assert created_file.status_code == 200
+    body = created_file.json()
+    assert body["ok"] is True
+    assert body["type"] == "file"
+    assert body["name"] == "nota.txt"
+    assert body["size"] == len("conteúdo ç".encode("utf-8"))
+    assert "message" in body
+    assert (
+        fake_docker.host_path("/app/nova/nota.txt").read_text(encoding="utf-8")
+        == "conteúdo ç"
+    )
+
+    preview = client.get(
+        "/api/containers/app/files/preview",
+        params={"path": "/app/nova/nota.txt"},
+    )
+    assert preview.status_code == 200
+    assert preview.json()["content"] == "conteúdo ç"
+
+    renamed = client.post(
+        "/api/containers/app/files/rename",
+        json={"path": "/app/nova/nota.txt", "new_name": "renomeado.txt"},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["ok"] is True
+    assert renamed.json()["path"] == "/app/nova/renomeado.txt"
+    assert renamed.json()["old_path"] == "/app/nova/nota.txt"
+    assert fake_docker.host_path("/app/nova/renomeado.txt").exists()
+
+    moved = client.post(
+        "/api/containers/app/files/move",
+        json={
+            "paths": ["/app/nova/renomeado.txt"],
+            "destination": "/app",
+        },
+    )
+    assert moved.status_code == 200
+    assert moved.json()["ok"] is True
+    assert moved.json()["count"] == 1
+    assert moved.json()["moved"][0]["to"] == "/app/renomeado.txt"
+    assert fake_docker.host_path("/app/renomeado.txt").exists()
+
+    deleted = client.post(
+        "/api/containers/app/files/delete",
+        json={"paths": ["/app/renomeado.txt", "/app/nova"]},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["ok"] is True
+    assert deleted.json()["count"] == 2
+    assert not fake_docker.host_path("/app/renomeado.txt").exists()
+    assert not fake_docker.host_path("/app/nova").exists()
+
+    fake_docker.write("/app/query1.txt", "1")
+    fake_docker.write("/app/query2.txt", "2")
+    del_query = client.delete(
+        "/api/containers/app/files",
+        params=[("paths", "/app/query1.txt"), ("path", "/app/query2.txt")],
+    )
+    assert del_query.status_code == 200
+    assert del_query.json()["ok"] is True
+    assert del_query.json()["count"] == 2
+    assert not fake_docker.host_path("/app/query1.txt").exists()
+    assert not fake_docker.host_path("/app/query2.txt").exists()
+
+
+def test_http_file_mutation_routes_errors(client, fake_docker, monkeypatch):
+    fake_docker.write("/app/existente.txt", "x")
+    fake_docker.write("/app/real/base.txt", "base")
+    fake_docker.symlink("/app/linkdir", "real")
+    fake_docker.symlink("/app/linkfile", "real/base.txt")
+    fake_docker.mkdir("/app/dest")
+
+    cases = [
+        (
+            "post",
+            "/api/containers/app/files/create",
+            {"path": "/app/existente.txt", "type": "file"},
+            409,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/create",
+            {"path": "/app/ausente/x.txt", "type": "file"},
+            404,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/create",
+            {"path": "/", "type": "file"},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/create",
+            {"path": "/app/x", "type": "socket"},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/create",
+            {"path": "/app/x", "type": "dir", "content": "x"},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/create",
+            {"path": "/app/linkdir/x", "type": "file"},
+            400,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/rename",
+            {"path": "/app/existente.txt", "new_name": "dest"},
+            409,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/rename",
+            {"path": "/app/ausente.txt", "new_name": "x"},
+            404,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/rename",
+            {"path": "/app/linkfile", "new_name": "x"},
+            400,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/rename",
+            {"path": "/app/existente.txt", "new_name": "../fora"},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/rename",
+            {"path": "/", "new_name": "x"},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/move",
+            {"paths": ["/app/existente.txt"], "destination": "/app/linkdir"},
+            400,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/move",
+            {"paths": ["/"], "destination": "/app/dest"},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/move",
+            {"paths": ["/app/existente.txt"], "destination": "/app/ausente"},
+            404,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/move",
+            {"paths": [], "destination": "/app/dest"},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/delete",
+            {"paths": ["/app/ausente.txt"]},
+            404,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/delete",
+            {"paths": ["/app/linkfile"]},
+            400,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/delete",
+            {"paths": ["/"]},
+            422,
+        ),
+        (
+            "post",
+            "/api/containers/app/files/delete",
+            {"paths": []},
+            422,
+        ),
+        ("delete", "/api/containers/app/files", None, 400),
+    ]
+    for method, route, payload, status in cases:
+        if method == "post":
+            response = client.post(route, json=payload)
+        else:
+            response = client.delete(route)
+        assert response.status_code == status, (route, payload)
+        assert "detail" in response.json()
+
+    root_query = client.delete(
+        "/api/containers/app/files", params={"paths": "/"}
+    )
+    assert root_query.status_code == 400
+    assert fake_docker.host_path("/app/existente.txt").exists()
+    assert fake_docker.host_path("/app/real/base.txt").exists()
+    assert fake_docker.host_path("/app/dest").is_dir()
+
+    fake_docker.mkdir("/app/self/sub")
+    self_move = client.post(
+        "/api/containers/app/files/move",
+        json={"paths": ["/app/self"], "destination": "/app/self/sub"},
+    )
+    assert self_move.status_code == 400
+    assert "dentro dele mesmo" in self_move.json()["detail"]
+
+    monkeypatch.setattr(cf, "MAX_WRITE_BYTES", 4)
+    too_big = client.post(
+        "/api/containers/app/files/create",
+        json={"path": "/app/grande.txt", "type": "file", "content": "12345"},
+    )
+    assert too_big.status_code == 413
+    assert not fake_docker.host_path("/app/grande.txt").exists()
+
+    for name, status in (("stopped", 409), ("paused", 409), ("missing", 404)):
+        response = client.post(
+            f"/api/containers/{name}/files/delete",
+            json={"paths": ["/app/existente.txt"]},
+        )
+        assert response.status_code == status, name
+    assert fake_docker.host_path("/app/existente.txt").exists()
+
+
+def test_http_new_mutation_routes_require_auth_and_csrf(fake_docker, monkeypatch):
+    fake_docker.write("/app/a.txt", "a")
+    fake_docker.mkdir("/app/dest")
+    monkeypatch.setenv("DOCKPILOT_AUTH", "ana:senha")
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        requests = [
+            ("post", "/api/containers/app/files/create", {"path": "/app/novo.txt", "type": "file"}),
+            ("post", "/api/containers/app/files/rename", {"path": "/app/a.txt", "new_name": "b.txt"}),
+            ("post", "/api/containers/app/files/move", {"paths": ["/app/a.txt"], "destination": "/app/dest"}),
+            ("post", "/api/containers/app/files/delete", {"paths": ["/app/a.txt"]}),
+        ]
+        for method, route, payload in requests:
+            response = client.post(route, json=payload)
+            assert response.status_code == 401, route
+        assert client.delete("/api/containers/app/files", params={"paths": "/app/a.txt"}).status_code == 401
+        assert not fake_docker.host_path("/app/novo.txt").exists()
+        assert fake_docker.host_path("/app/a.txt").exists()
+
+        login = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        ok = client.post(
+            "/api/containers/app/files/create",
+            json={"path": "/app/novo.txt", "type": "file", "content": "x"},
+        )
+        assert ok.status_code == 200
+        assert fake_docker.host_path("/app/novo.txt").exists()
+
+    monkeypatch.delenv("DOCKPILOT_AUTH", raising=False)
+    app2 = create_app()
+    with TestClient(app2, base_url="http://localhost") as client:
+        evil = {"host": "localhost", "origin": "https://evil.example"}
+        for method, route, payload in (
+            ("post", "/api/containers/app/files/create", {"path": "/app/csrf.txt", "type": "file"}),
+            ("post", "/api/containers/app/files/rename", {"path": "/app/a.txt", "new_name": "csrf.txt"}),
+            ("post", "/api/containers/app/files/move", {"paths": ["/app/a.txt"], "destination": "/app/dest"}),
+            ("post", "/api/containers/app/files/delete", {"paths": ["/app/a.txt"]}),
+        ):
+            response = client.post(route, json=payload, headers=evil)
+            assert response.status_code == 403, route
+        del_evil = client.delete(
+            "/api/containers/app/files",
+            params={"paths": "/app/a.txt"},
+            headers=evil,
+        )
+        assert del_evil.status_code == 403
+        assert not fake_docker.host_path("/app/csrf.txt").exists()
+        assert fake_docker.host_path("/app/a.txt").exists()
+
+        allowed = client.post(
+            "/api/containers/app/files/create",
+            json={"path": "/app/csrf.txt", "type": "file"},
+            headers={"host": "localhost", "origin": "http://localhost"},
+        )
+        assert allowed.status_code == 200
+        assert fake_docker.host_path("/app/csrf.txt").exists()
+
+
+def test_openapi_lists_new_file_mutation_routes():
+    app = create_app()
+    schema = app.openapi()
+    paths = schema["paths"]
+    expected = {
+        "/api/containers/{name}/files/create": {"post"},
+        "/api/containers/{name}/files/rename": {"post"},
+        "/api/containers/{name}/files/move": {"post"},
+        "/api/containers/{name}/files/delete": {"post"},
+        "/api/containers/{name}/files": {"get", "delete"},
+    }
+    for route, methods in expected.items():
+        assert route in paths, route
+        assert methods.issubset(set(paths[route].keys())), route
+        for method in methods:
+            assert paths[route][method].get("tags")
+
+
+def test_http_file_mutation_routes_return_409_when_container_locked(
+    client, fake_docker, monkeypatch
+):
+    fake_docker.write("/app/a.txt", "a")
+    fake_docker.mkdir("/app/dest")
+
+    def fail_backend(*args, **kwargs):
+        raise AssertionError("backend chamado apesar do lock do container")
+
+    for attr in (
+        "write_text_file",
+        "create_entry",
+        "rename_entry",
+        "move_entries",
+        "delete_entry",
+    ):
+        monkeypatch.setattr(cf, attr, fail_backend)
+
+    requests = [
+        ("put", "/api/containers/app/files/content",
+         {"path": "/app/a.txt", "content": "b"}),
+        ("post", "/api/containers/app/files/create",
+         {"path": "/app/novo.txt", "type": "file"}),
+        ("post", "/api/containers/app/files/rename",
+         {"path": "/app/a.txt", "new_name": "b.txt"}),
+        ("post", "/api/containers/app/files/move",
+         {"paths": ["/app/a.txt"], "destination": "/app/dest"}),
+        ("post", "/api/containers/app/files/delete",
+         {"paths": ["/app/a.txt"]}),
+    ]
+    with files_api._container_lock("app"):
+        for method, route, payload in requests:
+            response = getattr(client, method)(route, json=payload)
+            assert response.status_code == 409, route
+            assert "outra operação" in response.json().get("detail", "")
+        delete_query = client.delete(
+            "/api/containers/app/files", params={"paths": "/app/a.txt"}
+        )
+        assert delete_query.status_code == 409
+    assert fake_docker.host_path("/app/a.txt").is_file()
+
+
+def test_create_script_falls_back_to_mv_when_hardlink_fails(tmp_path):
+    root = tmp_path / "root"
+    app_dir = root / "app"
+    app_dir.mkdir(parents=True)
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    fake_ln = fake_bin / "ln"
+    fake_ln.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_ln.chmod(0o755)
+
+    target = app_dir / "novo.txt"
+    content = "conteúdo sem hardlink"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    proc = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            cf._CREATE_SCRIPT,
+            "sh",
+            str(target),
+            "file",
+            str(len(content.encode("utf-8"))),
+            ".dockpilot-create-tmp",
+        ],
+        input=content.encode("utf-8"),
+        env=env,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.startswith(b"OK\x00")
+    assert target.read_text(encoding="utf-8") == content
+    leftovers = [p.name for p in app_dir.iterdir() if p.name.startswith(".dockpilot-create-")]
+    assert leftovers == []

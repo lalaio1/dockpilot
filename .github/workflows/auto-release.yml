@@ -1,0 +1,172 @@
+name: Auto Release
+
+"on":
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'push' ||
+       (!contains(github.event.head_commit.message, '[skip ci]') &&
+        !startsWith(github.event.head_commit.message, 'chore(release):')))
+    steps:
+      - name: Checkout (histórico e tags completos)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Determine next version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+            echo "Repositório sem commits; nada a lançar."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "existing_tag=" >> "$GITHUB_OUTPUT"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          initial_args=()
+          if ! git tag --merged HEAD --list 'v[0-9]*' | grep -q .; then
+            echo "Nenhuma tag de versão encontrada; primeiro release usa a versão atual do VERSION."
+            initial_args=(--initial-release)
+          fi
+
+          python scripts/bump_version.py --write --notes-file release-notes.md --json "${initial_args[@]}" > release-info.json
+          cat release-info.json
+
+          version="$(python -c 'import json; print(json.load(open("release-info.json")).get("next_version") or "")')"
+          tag="$(python -c 'import json; print(json.load(open("release-info.json")).get("tag") or "")')"
+          changed="$(python -c 'import json; print("true" if json.load(open("release-info.json")).get("changed") else "false")')"
+          initial="$(python -c 'import json; print("true" if json.load(open("release-info.json")).get("initial") else "false")')"
+          bump="$(python -c 'import json; print(json.load(open("release-info.json")).get("bump") or "none")')"
+
+          existing_tag=""
+          if [ "$changed" = "true" ] && [ -n "$tag" ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Tag $tag já existe; nada a publicar."
+            existing_tag="$tag"
+            changed="false"
+          fi
+          if [ -z "$existing_tag" ] && [ "$changed" != "true" ]; then
+            # Permite recuperar a GitHub Release em rerun/dispatch caso a tag
+            # já exista (por exemplo, após falha na criação da release).
+            _head_tag="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+            case "$_head_tag" in
+              v[0-9]*.[0-9]*.[0-9]*) existing_tag="$_head_tag" ;;
+            esac
+          fi
+
+          {
+            echo "changed=$changed"
+            echo "initial=$initial"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "existing_tag=$existing_tag"
+            echo "bump=$bump"
+            if [ "$changed" = "true" ]; then echo "skip=false"; else echo "skip=true"; fi
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$changed" = "true" ]; then
+            echo "Próximo release: $tag (bump=$bump, initial=$initial)" >> "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$existing_tag" ]; then
+            echo "Tag $existing_tag já existe; verificando/criando GitHub Release pendente." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Nenhuma mudança relevante desde a última tag; release ignorado." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Commit bump, create annotated tag and push
+        id: publish
+        if: steps.version.outputs.changed == 'true'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+          tag="$RELEASE_TAG"
+          if [ -z "$version" ] || [ -z "$tag" ]; then
+            echo "::error::versão ou tag ausente na saída do bump_version.py"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Tag $tag já existe; nada a publicar."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git diff --quiet -- VERSION; then
+            git add VERSION
+            git commit -m "chore(release): $tag [skip ci]"
+          fi
+          git tag -a "$tag" -m "DockPilot $tag"
+          git push --atomic origin "HEAD:refs/heads/main" "refs/tags/$tag"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        if: >-
+          (steps.version.outputs.changed == 'true' && steps.publish.outputs.pushed == 'true') ||
+          steps.version.outputs.existing_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          EXISTING_TAG: ${{ steps.version.outputs.existing_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$EXISTING_TAG" ]; then
+            tag="$EXISTING_TAG"
+          else
+            tag="$RELEASE_TAG"
+          fi
+          if [ -z "$tag" ]; then
+            echo "::error::tag ausente para criar a GitHub Release"
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag já existe; nada a fazer."
+            exit 0
+          fi
+          if [ -s release-notes.md ]; then
+            gh release create "$tag" \
+              --title "DockPilot $tag" \
+              --notes-file release-notes.md \
+              --verify-tag
+          else
+            gh release create "$tag" \
+              --title "DockPilot $tag" \
+              --generate-notes \
+              --verify-tag
+          fi
+
+      - name: Clean up persisted credentials
+        if: always()
+        shell: bash
+        run: |
+          git config --unset-all http.https://github.com/.extraheader || true

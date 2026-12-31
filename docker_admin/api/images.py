@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
-from ..docker_client import _ensure_ref
+from ..docker_client import DockerError, _build_args, _ensure_ref, _pull_args
 from ..image_catalog import CATEGORY_IDS, catalog_payload
 from ..models import (
     ImageBuildPayload,
@@ -15,8 +17,40 @@ from ..models import (
     ImageTagPayload,
 )
 from ..runtime import docker
+from .streams import _stream_command_progress, _streaming_response
 
 router = APIRouter(prefix="/api/images", tags=["imagens"])
+
+
+def _acquire_stream_slot():
+    client = docker
+    acquire = getattr(client, "acquire_heavy_slot", None) if client is not None else None
+    release = getattr(client, "release_heavy_slot", None) if client is not None else None
+    if not callable(acquire) or not callable(release):
+        return lambda: None
+    if not acquire():
+        raise DockerError(
+            "O DockPilot está ocupado com outras operações pesadas no Docker.",
+            status_code=429,
+            hint="Aguarde a conclusão de builds, pulls ou criações em andamento e tente novamente.",
+        )
+    released = False
+
+    def _release() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            release()
+
+    return _release
+
+
+async def _with_release(generator, release):
+    try:
+        async for chunk in generator:
+            yield chunk
+    finally:
+        release()
 
 
 class PrunePayload(BaseModel):
@@ -60,6 +94,24 @@ def pull_image(payload: ImagePullPayload) -> dict[str, Any]:
     return docker.pull_image(payload.reference, platform=payload.platform)
 
 
+@router.post("/pull/stream")
+async def pull_image_stream(request: Request, payload: ImagePullPayload) -> StreamingResponse:
+    args = _pull_args(payload.reference, platform=payload.platform)
+    safe_reference = args[-1]
+    release = _acquire_stream_slot()
+    generator = _stream_command_progress(
+        request,
+        args,
+        success_message=f"Imagem '{safe_reference}' baixada com sucesso.",
+        output_limit=12_000,
+        timeout=300.0,
+    )
+    return _streaming_response(
+        _with_release(generator, release),
+        background=BackgroundTask(release),
+    )
+
+
 @router.post("/run")
 def run_image_command(payload: ImageRunPayload) -> dict[str, Any]:
     return docker.run_ephemeral(
@@ -99,4 +151,29 @@ def build_image(payload: ImageBuildPayload) -> dict[str, Any]:
         build_args=payload.build_args,
         no_cache=payload.no_cache,
         platform=payload.platform,
+    )
+
+
+@router.post("/build/stream")
+async def build_image_stream(request: Request, payload: ImageBuildPayload) -> StreamingResponse:
+    args = _build_args(
+        payload.tag,
+        payload.context,
+        dockerfile=payload.dockerfile,
+        build_args=payload.build_args,
+        no_cache=payload.no_cache,
+        platform=payload.platform,
+    )
+    safe_tag = args[2]
+    release = _acquire_stream_slot()
+    generator = _stream_command_progress(
+        request,
+        args,
+        success_message=f"Imagem '{safe_tag}' construída com sucesso.",
+        output_limit=30_000,
+        timeout=600.0,
+    )
+    return _streaming_response(
+        _with_release(generator, release),
+        background=BackgroundTask(release),
     )

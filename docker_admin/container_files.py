@@ -34,6 +34,7 @@ MAX_ARCHIVE_FILE_BYTES = 128 * 1024 * 1024
 MAX_ARCHIVE_TOTAL_BYTES = 256 * 1024 * 1024
 MAX_WALK_OUTPUT = 16 * 1024 * 1024
 MAX_UPLOAD_FILENAME_BYTES = 255
+MAX_MUTATION_SELECTION = 100
 
 _TIMEOUT_LIST = 30.0
 _TIMEOUT_PREVIEW = 30.0
@@ -43,6 +44,8 @@ _TIMEOUT_TRANSFER = 300.0
 _TIMEOUT_UPLOAD = 300.0
 _TIMEOUT_WRITE = 60.0
 _TIMEOUT_ARCHIVE_FILE = 120.0
+_TIMEOUT_MUTATION = 30.0
+_TIMEOUT_DELETE = 120.0
 
 _FORBIDDEN_ARCHIVE_ROOTS = ("/proc", "/sys", "/dev")
 
@@ -262,6 +265,234 @@ printf 'OK\000'
 '''
 
 
+_PATH_GUARD_SCRIPT = r'''
+_guard_parent() {
+  _g_path=$1
+  case "$_g_path" in
+    /|''|.|..) return 29 ;;
+    /*) ;;
+    *) return 32 ;;
+  esac
+  case "$_g_path" in
+    *//*|*/../*|*/..|*/./*|*/. ) return 32 ;;
+  esac
+  _g_dir=${_g_path%/*}
+  [ -n "$_g_dir" ] || _g_dir=/
+  _g_rest=${_g_dir#/}
+  _g_cur=
+  while [ -n "$_g_rest" ]; do
+    _g_comp=${_g_rest%%/*}
+    if [ "$_g_rest" = "$_g_comp" ]; then _g_rest=; else _g_rest=${_g_rest#*/}; fi
+    if [ -z "$_g_comp" ] || [ "$_g_comp" = "." ] || [ "$_g_comp" = ".." ]; then return 32; fi
+    if [ -z "$_g_cur" ]; then _g_cur=/$_g_comp; else _g_cur=$_g_cur/$_g_comp; fi
+    if [ -L "$_g_cur" ]; then return 19; fi
+  done
+  return 0
+}
+'''
+
+_CREATE_SCRIPT = _PATH_GUARD_SCRIPT + r'''
+p=$1
+kind=$2
+expected=$3
+tmpname=$4
+_guard_parent "$p" || exit $?
+case "$p" in
+  /*/*) name=${p##*/}; d=${p%/*}; [ -n "$d" ] || d=/ ;;
+  /*) name=${p#/}; d=/ ;;
+  *) exit 32 ;;
+esac
+if [ -z "$name" ] || [ "$name" = "." ] || [ "$name" = ".." ]; then exit 32; fi
+if [ -L "$p" ]; then exit 19; fi
+if [ -e "$p" ]; then exit 30; fi
+if [ ! -e "$d" ] && [ ! -L "$d" ]; then exit 31; fi
+if [ -L "$d" ]; then exit 19; fi
+if [ ! -d "$d" ]; then exit 32; fi
+if [ ! -w "$d" ] || [ ! -x "$d" ]; then exit 34; fi
+if [ "$kind" = "dir" ]; then
+  if [ "$expected" != "0" ]; then exit 36; fi
+  if [ -L "$p" ]; then exit 19; fi
+  if [ -e "$p" ]; then exit 30; fi
+  mkdir "$p" 2>/dev/null || {
+    if [ -L "$p" ]; then exit 19; fi
+    if [ -e "$p" ]; then exit 30; fi
+    exit 35
+  }
+  mtime=$(stat -c %Y "$p" 2>/dev/null || true)
+  case "$mtime" in ''|*[!0-9]*) mtime=0;; esac
+  printf 'OK\000%s\000%s\000' "0" "$mtime"
+  exit 0
+fi
+if [ "$kind" != "file" ]; then exit 36; fi
+if [ "$d" = "/" ]; then tmp=/$tmpname; else tmp=$d/$tmpname; fi
+if [ -e "$tmp" ] || [ -L "$tmp" ]; then exit 35; fi
+cleanup() { rm -f "$tmp" 2>/dev/null || true; }
+trap cleanup EXIT HUP INT TERM
+case "$expected" in ''|*[!0-9]*) exit 36;; esac
+if [ "$expected" -gt 0 ] 2>/dev/null; then
+  cat > "$tmp" || exit 35
+else
+  : > "$tmp" || exit 35
+fi
+actual=$(wc -c < "$tmp" 2>/dev/null || true)
+case "$actual" in ''|*[!0-9]*) exit 35;; esac
+if [ "$actual" != "$expected" ]; then exit 35; fi
+if [ -L "$p" ]; then exit 19; fi
+if [ -e "$p" ]; then exit 30; fi
+if ln "$tmp" "$p" 2>/dev/null; then
+  rm -f "$tmp" 2>/dev/null || true
+else
+  if [ -L "$p" ]; then exit 19; fi
+  if [ -e "$p" ]; then exit 30; fi
+  # Fallback para filesystems sem suporte a hardlinks: mv -n evita sobrescrever.
+  if ! mv -n "$tmp" "$p" 2>/dev/null; then
+    if [ -L "$p" ]; then exit 19; fi
+    if [ -e "$p" ]; then exit 30; fi
+    exit 35
+  fi
+  if [ -e "$tmp" ] || [ ! -e "$p" ]; then exit 35; fi
+fi
+trap - 0 1 2 15 2>/dev/null || true
+mtime=$(stat -c %Y "$p" 2>/dev/null || true)
+case "$mtime" in ''|*[!0-9]*) mtime=0;; esac
+printf 'OK\000%s\000%s\000' "$actual" "$mtime"
+'''
+
+_RENAME_SCRIPT = _PATH_GUARD_SCRIPT + r'''
+src=$1
+dst=$2
+_guard_parent "$src" || exit $?
+_guard_parent "$dst" || exit $?
+case "$src" in
+  /*/*) sname=${src##*/}; sd=${src%/*}; [ -n "$sd" ] || sd=/ ;;
+  /*) sname=${src#/}; sd=/ ;;
+  *) exit 32 ;;
+esac
+case "$dst" in
+  /*/*) dname=${dst##*/}; dd=${dst%/*}; [ -n "$dd" ] || dd=/ ;;
+  /*) dname=${dst#/}; dd=/ ;;
+  *) exit 32 ;;
+esac
+if [ -z "$sname" ] || [ "$sname" = "." ] || [ "$sname" = ".." ]; then exit 32; fi
+if [ -z "$dname" ] || [ "$dname" = "." ] || [ "$dname" = ".." ]; then exit 32; fi
+if [ -L "$src" ]; then exit 19; fi
+if [ ! -e "$src" ]; then exit 31; fi
+if [ ! -f "$src" ] && [ ! -d "$src" ]; then exit 21; fi
+if [ -L "$dst" ]; then exit 19; fi
+if [ -e "$dst" ]; then exit 30; fi
+if [ "$src" = "$dst" ]; then exit 30; fi
+if [ ! -d "$sd" ]; then exit 32; fi
+if [ ! -d "$dd" ]; then
+  if [ -L "$dd" ]; then exit 19; fi
+  if [ ! -e "$dd" ]; then exit 31; fi
+  exit 32
+fi
+if [ ! -w "$sd" ] || [ ! -x "$sd" ]; then exit 34; fi
+if [ ! -w "$dd" ] || [ ! -x "$dd" ]; then exit 34; fi
+if [ -L "$src" ]; then exit 19; fi
+if [ ! -e "$src" ]; then exit 31; fi
+if [ -L "$dst" ]; then exit 19; fi
+if [ -e "$dst" ]; then exit 30; fi
+if ! mv -n "$src" "$dst" 2>/dev/null; then
+  if [ -L "$dst" ]; then exit 19; fi
+  if [ -e "$dst" ]; then exit 30; fi
+  if [ ! -e "$src" ] && [ ! -L "$src" ]; then exit 31; fi
+  exit 35
+fi
+if [ -e "$src" ] || [ -L "$src" ]; then
+  if [ -L "$dst" ]; then exit 19; fi
+  if [ -e "$dst" ]; then exit 30; fi
+  exit 35
+fi
+printf 'OK\000'
+'''
+
+_MOVE_SCRIPT = _PATH_GUARD_SCRIPT + r'''
+dest=$1
+shift
+if [ "$#" -lt 1 ]; then exit 32; fi
+if [ "$dest" != "/" ]; then
+  _guard_parent "$dest" || exit $?
+  if [ -L "$dest" ]; then exit 19; fi
+fi
+if [ ! -e "$dest" ]; then exit 31; fi
+if [ ! -d "$dest" ]; then exit 32; fi
+if [ ! -w "$dest" ] || [ ! -x "$dest" ]; then exit 34; fi
+seen="
+"
+for src in "$@"; do
+  _guard_parent "$src" || exit $?
+  case "$src" in
+    /*/*) sname=${src##*/} ;;
+    /*) sname=${src#/} ;;
+    *) exit 32 ;;
+  esac
+  if [ -z "$sname" ] || [ "$sname" = "." ] || [ "$sname" = ".." ]; then exit 32; fi
+  if [ -L "$src" ]; then exit 19; fi
+  if [ ! -e "$src" ]; then exit 31; fi
+  if [ ! -f "$src" ] && [ ! -d "$src" ]; then exit 21; fi
+  if [ "$dest" = "$src" ]; then exit 33; fi
+  case "$dest" in "$src"/*) exit 33 ;; esac
+  if [ "$dest" = "/" ]; then target=/$sname; else target=$dest/$sname; fi
+  if [ "$target" = "$src" ]; then exit 30; fi
+  case "$seen" in
+    *"
+$target
+"*) exit 30 ;;
+  esac
+  seen="$seen$target
+"
+  if [ -L "$target" ]; then exit 19; fi
+  if [ -e "$target" ]; then exit 30; fi
+done
+for src in "$@"; do
+  sname=${src##*/}
+  if [ "$dest" = "/" ]; then target=/$sname; else target=$dest/$sname; fi
+  if [ -L "$src" ]; then exit 19; fi
+  if [ ! -e "$src" ]; then exit 31; fi
+  if [ -L "$target" ]; then exit 19; fi
+  if [ -e "$target" ]; then exit 30; fi
+  if ! mv -n "$src" "$target" 2>/dev/null; then
+    if [ -L "$target" ]; then exit 19; fi
+    if [ -e "$target" ]; then exit 30; fi
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then exit 31; fi
+    exit 35
+  fi
+  if [ -e "$src" ] || [ -L "$src" ]; then
+    if [ -L "$target" ]; then exit 19; fi
+    if [ -e "$target" ]; then exit 30; fi
+    exit 35
+  fi
+done
+printf 'OK\000'
+'''
+
+_DELETE_SCRIPT = _PATH_GUARD_SCRIPT + r'''
+if [ "$#" -lt 1 ]; then exit 32; fi
+for p in "$@"; do
+  case "$p" in /|''|.|..) exit 29 ;; esac
+  _guard_parent "$p" || exit $?
+  case "$p" in
+    /*/*) name=${p##*/}; d=${p%/*}; [ -n "$d" ] || d=/ ;;
+    /*) name=${p#/}; d=/ ;;
+    *) exit 32 ;;
+  esac
+  if [ -z "$name" ] || [ "$name" = "." ] || [ "$name" = ".." ]; then exit 32; fi
+  if [ -L "$p" ]; then exit 19; fi
+  if [ ! -e "$p" ]; then exit 31; fi
+  if [ ! -f "$p" ] && [ ! -d "$p" ]; then exit 21; fi
+  if [ ! -w "$d" ] || [ ! -x "$d" ]; then exit 34; fi
+done
+for p in "$@"; do
+  if [ -L "$p" ]; then exit 19; fi
+  if [ ! -e "$p" ]; then exit 31; fi
+  rm -rf "$p" 2>/dev/null || exit 35
+  if [ -e "$p" ] || [ -L "$p" ]; then exit 35; fi
+done
+printf 'OK\000'
+'''
+
+
 def validate_container_name(name: str) -> str:
     try:
         return _ensure_name(name, "Nome do container")
@@ -356,6 +587,29 @@ def parent_container_path(path: str) -> str | None:
         return None
     parent = path.rsplit("/", 1)[0]
     return parent or "/"
+
+
+def _normalize_mutation_path(
+    value: str, *, allow_root: bool = False, label: str = "Caminho"
+) -> str:
+    if isinstance(value, str):
+        if ".." in value.split("/"):
+            raise DockerError(
+                f"{label} não pode conter segmentos '..'.", status_code=400
+            )
+    return normalize_container_path(value, allow_root=allow_root, label=label)
+
+
+def _prune_nested_paths(paths: list[str]) -> list[str]:
+    return [
+        path
+        for path in paths
+        if not any(
+            other != path
+            and (path == other or path.startswith(other.rstrip("/") + "/"))
+            for other in paths
+        )
+    ]
 
 
 @dataclass
@@ -737,6 +991,46 @@ def _raise_exec_error(result: ExecResult) -> None:
             502,
             "Verifique as permissões e o espaço disponível no container.",
         ),
+        29: (
+            "A raiz do container não pode ser usada nesta operação.",
+            400,
+            "Selecione um arquivo ou diretório específico.",
+        ),
+        30: (
+            "Já existe um item com esse nome no destino.",
+            409,
+            "Escolha outro nome ou remova o item existente.",
+        ),
+        31: (
+            "O caminho informado não existe no container.",
+            404,
+            "",
+        ),
+        32: (
+            "Destino ou entrada inválida para a operação.",
+            400,
+            "Verifique o caminho e o tipo do item.",
+        ),
+        33: (
+            "Não é possível mover um item para dentro dele mesmo.",
+            400,
+            "",
+        ),
+        34: (
+            "Sem permissão para realizar a operação no container.",
+            403,
+            "Verifique as permissões da pasta de origem ou destino.",
+        ),
+        35: (
+            "Não foi possível concluir a operação no sistema de arquivos do container.",
+            500,
+            "Verifique permissões, espaço disponível e tente novamente.",
+        ),
+        36: (
+            "Tipo de entrada ou conteúdo inválido para a operação.",
+            400,
+            "",
+        ),
     }
     if code in messages:
         message, status, hint = messages[code]
@@ -1096,6 +1390,312 @@ def _limit_label(value: int) -> str:
         if value >= size and value % size == 0:
             return f"{value // size} {unit}"
     return f"{value} bytes"
+
+
+def create_entry(
+    name: str,
+    path: str,
+    entry_type: str = "file",
+    content: str = "",
+) -> dict[str, Any]:
+    name = validate_container_name(name)
+    require_running_container(name)
+    if entry_type not in ("file", "dir"):
+        raise DockerError(
+            "Tipo de entrada inválido. Use 'file' ou 'dir'.", status_code=400
+        )
+    if not isinstance(content, str):
+        raise DockerError("Conteúdo inválido.", status_code=400)
+    normalized = _normalize_mutation_path(path, allow_root=False, label="Caminho")
+    entry_name = validate_filename(basename(normalized))
+    parent = parent_container_path(normalized)
+    if parent is None:
+        raise DockerError(
+            "Não é possível criar a raiz '/' do container.",
+            status_code=400,
+            hint="Informe um nome de arquivo ou diretório dentro da raiz.",
+        )
+    if entry_type == "dir":
+        if content:
+            raise DockerError(
+                "Um diretório não pode ser criado com conteúdo.",
+                status_code=400,
+            )
+        result = _exec_checked(
+            name,
+            _CREATE_SCRIPT,
+            [normalized, "dir", "0", ""],
+            timeout=_TIMEOUT_MUTATION,
+            max_output=4096,
+        )
+        if not result.stdout.startswith(b"OK\0"):
+            raise DockerError(
+                "Resposta inválida ao criar o diretório no container.",
+                status_code=502,
+            )
+        fields = result.stdout.split(b"\0")
+        mtime = _parse_nonneg_int(fields[2]) if len(fields) > 2 else -1
+        return {
+            "ok": True,
+            "container": name,
+            "path": normalized,
+            "parent": parent,
+            "name": entry_name,
+            "type": "dir",
+            "size": 0,
+            "mtime": max(0, mtime),
+            "message": f"Diretório '{entry_name}' criado com sucesso.",
+        }
+    if "\x00" in content:
+        raise DockerError(
+            "O conteúdo contém caracteres inválidos (byte nulo).",
+            status_code=400,
+        )
+    try:
+        data = content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DockerError(
+            "O conteúdo enviado não é um texto UTF-8 válido.", status_code=400
+        ) from exc
+    if len(data) > MAX_WRITE_BYTES:
+        raise DockerError(
+            f"Arquivo grande demais para criação (limite de {_limit_label(MAX_WRITE_BYTES)}).",
+            status_code=413,
+            hint="Crie o arquivo vazio e edite-o ou use o terminal do container.",
+        )
+    tmp_name = f".dockpilot-create-{secrets.token_hex(12)}.tmp"
+    proc = _spawn_exec(
+        name,
+        _CREATE_SCRIPT,
+        [normalized, "file", str(len(data)), tmp_name],
+        interactive=True,
+        stdin=subprocess.PIPE,
+    )
+    stream = _ProcessStream(proc)
+    try:
+        stdin = proc.stdin
+        if stdin is None:
+            raise DockerError(
+                "Não foi possível criar o arquivo no container.",
+                status_code=502,
+            )
+        try:
+            if data:
+                stdin.write(data)
+                stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        try:
+            stdin.close()
+        except Exception:
+            pass
+        result = stream.finish(_TIMEOUT_MUTATION, 4096)
+    finally:
+        stream.close()
+    if result.returncode != 0:
+        _raise_exec_error(result)
+    if not result.stdout.startswith(b"OK\0"):
+        raise DockerError(
+            "Resposta inválida ao criar o arquivo no container.",
+            status_code=502,
+        )
+    fields = result.stdout.split(b"\0")
+    size = _parse_nonneg_int(fields[1]) if len(fields) > 1 else -1
+    mtime = _parse_nonneg_int(fields[2]) if len(fields) > 2 else -1
+    if size < 0:
+        size = len(data)
+    if mtime < 0:
+        mtime = 0
+    return {
+        "ok": True,
+        "container": name,
+        "path": normalized,
+        "parent": parent,
+        "name": entry_name,
+        "type": "file",
+        "size": size,
+        "mtime": mtime,
+        "message": f"Arquivo '{entry_name}' criado com sucesso.",
+    }
+
+
+def rename_entry(name: str, path: str, new_name: str) -> dict[str, Any]:
+    name = validate_container_name(name)
+    require_running_container(name)
+    source = _normalize_mutation_path(path, allow_root=False, label="Caminho")
+    if not isinstance(new_name, str):
+        raise DockerError("Nome de arquivo inválido.", status_code=400)
+    new_name = validate_filename(new_name)
+    parent = parent_container_path(source)
+    if parent is None:
+        raise DockerError(
+            "A raiz '/' do container não pode ser renomeada.", status_code=400
+        )
+    destination = join_container_path(parent, new_name)
+    if destination == source:
+        raise DockerError(
+            "O novo nome deve ser diferente do nome atual.", status_code=400
+        )
+    result = _exec_checked(
+        name,
+        _RENAME_SCRIPT,
+        [source, destination],
+        timeout=_TIMEOUT_MUTATION,
+        max_output=4096,
+    )
+    if not result.stdout.startswith(b"OK\0"):
+        raise DockerError(
+            "Resposta inválida ao renomear o item no container.",
+            status_code=502,
+        )
+    stat_info = _stat_path(name, destination)
+    return {
+        "ok": True,
+        "container": name,
+        "path": destination,
+        "old_path": source,
+        "new_path": destination,
+        "name": new_name,
+        "type": stat_info["type"],
+        "size": stat_info["size"],
+        "mtime": stat_info["mtime"],
+        "message": f"'{basename(source)}' renomeado para '{new_name}' com sucesso.",
+    }
+
+
+def move_entries(
+    name: str,
+    source_paths: list[str],
+    destination: str,
+) -> dict[str, Any]:
+    name = validate_container_name(name)
+    require_running_container(name)
+    if not isinstance(source_paths, list) or not source_paths:
+        raise DockerError(
+            "Selecione ao menos um item para mover.", status_code=400
+        )
+    if len(source_paths) > MAX_MUTATION_SELECTION:
+        raise DockerError(
+            f"Selecione no máximo {MAX_MUTATION_SELECTION} itens por operação.",
+            status_code=400,
+        )
+    dest = _normalize_mutation_path(
+        destination, allow_root=True, label="Destino"
+    )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in source_paths:
+        source = _normalize_mutation_path(
+            raw, allow_root=False, label="Caminho de origem"
+        )
+        validate_filename(basename(source))
+        if source not in seen:
+            seen.add(source)
+            normalized.append(source)
+    normalized = _prune_nested_paths(normalized)
+    for source in normalized:
+        if dest == source or dest.startswith(source.rstrip("/") + "/"):
+            raise DockerError(
+                "Não é possível mover um item para dentro dele mesmo.",
+                status_code=400,
+            )
+    result = _exec_checked(
+        name,
+        _MOVE_SCRIPT,
+        [dest, *normalized],
+        timeout=_TIMEOUT_MUTATION,
+        max_output=4096,
+    )
+    if not result.stdout.startswith(b"OK\0"):
+        raise DockerError(
+            "Resposta inválida ao mover itens no container.",
+            status_code=502,
+        )
+    moved = [
+        {
+            "from": source,
+            "to": join_container_path(dest, basename(source)),
+            "name": basename(source),
+        }
+        for source in normalized
+    ]
+    if len(moved) == 1:
+        message = (
+            f"Item '{moved[0]['name']}' movido para '{dest}' com sucesso."
+        )
+    else:
+        message = f"{len(moved)} itens movidos para '{dest}' com sucesso."
+    return {
+        "ok": True,
+        "container": name,
+        "destination": dest,
+        "sources": normalized,
+        "moved": moved,
+        "count": len(moved),
+        "message": message,
+    }
+
+
+def delete_entry(
+    name: str, paths: str | list[str]
+) -> dict[str, Any]:
+    name = validate_container_name(name)
+    require_running_container(name)
+    if isinstance(paths, str):
+        raw_paths = [paths]
+    elif isinstance(paths, list):
+        raw_paths = paths
+    else:
+        raise DockerError("Lista de caminhos inválida.", status_code=400)
+    if not raw_paths:
+        raise DockerError(
+            "Selecione ao menos um item para excluir.", status_code=400
+        )
+    if len(raw_paths) > MAX_MUTATION_SELECTION:
+        raise DockerError(
+            f"Selecione no máximo {MAX_MUTATION_SELECTION} itens por operação.",
+            status_code=400,
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        normalized_path = _normalize_mutation_path(
+            raw, allow_root=False, label="Caminho"
+        )
+        if normalized_path == "/":
+            raise DockerError(
+                "A raiz '/' do container não pode ser excluída.",
+                status_code=400,
+                hint="Selecione um arquivo ou diretório específico.",
+            )
+        if normalized_path not in seen:
+            seen.add(normalized_path)
+            normalized.append(normalized_path)
+    pruned = _prune_nested_paths(normalized)
+    result = _exec_checked(
+        name,
+        _DELETE_SCRIPT,
+        pruned,
+        timeout=_TIMEOUT_DELETE,
+        max_output=4096,
+    )
+    if not result.stdout.startswith(b"OK\0"):
+        raise DockerError(
+            "Resposta inválida ao excluir itens no container.",
+            status_code=502,
+        )
+    if len(pruned) == 1:
+        message = f"'{basename(pruned[0])}' excluído com sucesso."
+    else:
+        message = f"{len(pruned)} itens excluídos com sucesso."
+    return {
+        "ok": True,
+        "container": name,
+        "paths": pruned,
+        "deleted": pruned,
+        "count": len(pruned),
+        "message": message,
+    }
 
 
 def _real_file_stat(name: str, path: str) -> dict[str, Any]:

@@ -10,6 +10,8 @@
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/vendor/xterm.css">
   <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/monitor.css">
+  <link rel="stylesheet" href="/static/css/updates.css">
   <script src="/static/vendor/xterm.js"></script>
   <script src="/static/vendor/addon-fit.js"></script>
   <script type="module" src="/static/js/app.js"></script>
@@ -94,7 +96,7 @@
           </button>
         </form>
         <div class="sidebar-version">
-          <span>DockPilot v1.1.0</span>
+          <span id="sidebar-version-text">DockPilot</span>
           <span>localhost</span>
         </div>
       </div>
@@ -114,6 +116,10 @@
           </div>
         </div>
         <div class="topbar-right">
+          <a href="https://github.com/lalaio1/dockpilot/releases" class="topbar-update hidden" id="topbar-update" target="_blank" rel="noopener noreferrer" title="Nova versão disponível">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+            <span id="topbar-update-label">Atualização disponível</span>
+          </a>
           <button type="button" class="topbar-search" id="topbar-search" title="Busca rápida (Ctrl+K)" aria-label="Abrir busca rápida">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
             <span class="topbar-search-label">Buscar…</span>

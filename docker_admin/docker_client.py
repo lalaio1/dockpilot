@@ -60,6 +60,99 @@ from .docker_helpers import (
 
 logger = logging.getLogger("dockpilot.docker")
 
+
+def _pull_args(reference: str, platform: str = "") -> list[str]:
+    """Valida e monta os argumentos de ``docker pull``.
+
+    Usado tanto pelo endpoint bloqueante quanto pelo streaming SSE para manter
+    exatamente as mesmas validações de segurança e a mesma linha de comando.
+    """
+    safe_reference = _ensure_ref(reference)
+    safe_platform = _ensure_platform(platform)
+    args = ["pull"]
+    if safe_platform:
+        args += ["--platform", safe_platform]
+    args.append(safe_reference)
+    return args
+
+
+def _build_args(
+    tag: str,
+    context: str,
+    *,
+    dockerfile: str = "",
+    build_args: dict[str, str] | None = None,
+    no_cache: bool = False,
+    platform: str = "",
+) -> list[str]:
+    """Valida e monta os argumentos de ``docker build``.
+
+    Compartilhado entre o endpoint bloqueante e o streaming SSE.
+    """
+    safe_tag = _ensure_ref(tag, "Tag")
+    safe_platform = _ensure_platform(platform)
+    raw_context = str(context or "").strip()
+    if not raw_context:
+        raise DockerError("Informe o diretório de contexto do build.", status_code=400)
+    try:
+        context_path = Path(raw_context).expanduser()
+        if not context_path.is_absolute():
+            context_path = config.BASE_DIR / context_path
+        context_path = context_path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DockerError(
+            "Diretório de contexto não encontrado.",
+            status_code=400,
+            hint="Informe um caminho existente no servidor onde o DockPilot está rodando.",
+        ) from exc
+    if not context_path.is_dir():
+        raise DockerError("O contexto do build deve ser um diretório.", status_code=400)
+
+    build_root_raw = os.environ.get("DOCKPILOT_BUILD_ROOT", "").strip()
+    if build_root_raw:
+        try:
+            build_root = Path(build_root_raw).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise DockerError(
+                "A raiz de builds configurada (DOCKPILOT_BUILD_ROOT) não existe.",
+                status_code=500,
+            ) from exc
+        if not context_path.is_relative_to(build_root):
+            raise DockerError(
+                "O diretório de contexto está fora da raiz permitida para builds (DOCKPILOT_BUILD_ROOT).",
+                status_code=400,
+            )
+
+    args = ["build", "-t", safe_tag, "--progress", "plain"]
+    if dockerfile:
+        try:
+            raw_df = Path(str(dockerfile)).expanduser()
+            df = raw_df if raw_df.is_absolute() else (context_path / raw_df)
+            df = df.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise DockerError("Dockerfile não encontrado.", status_code=400) from exc
+        if not df.is_relative_to(context_path):
+            raise DockerError(
+                "O Dockerfile deve estar dentro do diretório de contexto do build.",
+                status_code=400,
+            )
+        if not df.is_file():
+            raise DockerError("Dockerfile não encontrado.", status_code=400)
+        args += ["-f", str(df)]
+    if no_cache:
+        args.append("--no-cache")
+    if safe_platform:
+        args += ["--platform", safe_platform]
+    for key, value in (build_args or {}).items():
+        k = str(key)
+        v = str(value if value is not None else "")
+        if "\x00" in k or "\x00" in v or "\n" in k or "\r" in k or "\n" in v or "\r" in v:
+            raise DockerError("Argumento de build inválido.", status_code=400)
+        args += ["--build-arg", f"{k}={v}"]
+    args.append(str(context_path))
+    return args
+
+
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
     if plat.is_windows():
         try:
@@ -723,14 +816,18 @@ class DockerClient:
             raise DockerError("Imagem não encontrada.", status_code=404)
         return data[0]
 
+    def acquire_heavy_slot(self) -> bool:
+        """Reserva um slot de operação pesada sem bloquear (para streaming)."""
+        return bool(self._heavy._sem.acquire(blocking=False))
+
+    def release_heavy_slot(self) -> None:
+        """Libera um slot reservado por :meth:`acquire_heavy_slot`."""
+        self._heavy._sem.release()
+
     def pull_image(self, reference: str, *, platform: str = "") -> dict[str, Any]:
-        reference = _ensure_ref(reference)
-        platform = _ensure_platform(platform)
+        args = _pull_args(reference, platform)
+        safe_reference = args[-1]
         with self._heavy.slot():
-            args = ["pull"]
-            if platform:
-                args += ["--platform", platform]
-            args.append(reference)
             proc = self._run(
                 args,
                 timeout=300,
@@ -742,7 +839,7 @@ class DockerClient:
             output, truncated = _truncate(cleaned, 12_000, keep="tail")
             return {
                 "ok": True,
-                "message": f"Imagem '{reference}' baixada com sucesso.",
+                "message": f"Imagem '{safe_reference}' baixada com sucesso.",
                 "output": output,
                 "truncated": bool(proc.stdout_truncated or truncated),
             }
@@ -780,67 +877,15 @@ class DockerClient:
         no_cache: bool = False,
         platform: str = "",
     ) -> dict[str, Any]:
-        tag = _ensure_ref(tag, "Tag")
-        platform = _ensure_platform(platform)
-        raw_context = str(context or "").strip()
-        if not raw_context:
-            raise DockerError("Informe o diretório de contexto do build.", status_code=400)
-        context_path = Path(raw_context).expanduser()
-        if not context_path.is_absolute():
-            context_path = config.BASE_DIR / context_path
-        try:
-            context_path = context_path.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise DockerError(
-                "Diretório de contexto não encontrado.",
-                status_code=400,
-                hint="Informe um caminho existente no servidor onde o DockPilot está rodando.",
-            ) from exc
-        if not context_path.is_dir():
-            raise DockerError("O contexto do build deve ser um diretório.", status_code=400)
-
-        build_root_raw = os.environ.get("DOCKPILOT_BUILD_ROOT", "").strip()
-        if build_root_raw:
-            try:
-                build_root = Path(build_root_raw).expanduser().resolve(strict=True)
-            except (OSError, RuntimeError) as exc:
-                raise DockerError(
-                    "A raiz de builds configurada (DOCKPILOT_BUILD_ROOT) não existe.",
-                    status_code=500,
-                ) from exc
-            if not context_path.is_relative_to(build_root):
-                raise DockerError(
-                    "O diretório de contexto está fora da raiz permitida para builds (DOCKPILOT_BUILD_ROOT).",
-                    status_code=400,
-                )
-
-        args = ["build", "-t", tag, "--progress", "plain"]
-        if dockerfile:
-            raw_df = Path(str(dockerfile)).expanduser()
-            df = raw_df if raw_df.is_absolute() else (context_path / raw_df)
-            try:
-                df = df.resolve(strict=True)
-            except (OSError, RuntimeError) as exc:
-                raise DockerError("Dockerfile não encontrado.", status_code=400) from exc
-            if not df.is_relative_to(context_path):
-                raise DockerError(
-                    "O Dockerfile deve estar dentro do diretório de contexto do build.",
-                    status_code=400,
-                )
-            if not df.is_file():
-                raise DockerError("Dockerfile não encontrado.", status_code=400)
-            args += ["-f", str(df)]
-        if no_cache:
-            args.append("--no-cache")
-        if platform:
-            args += ["--platform", platform]
-        for key, value in (build_args or {}).items():
-            k = str(key)
-            v = str(value if value is not None else "")
-            if "\x00" in k or "\x00" in v or "\n" in k or "\r" in k or "\n" in v or "\r" in v:
-                raise DockerError("Argumento de build inválido.", status_code=400)
-            args += ["--build-arg", f"{k}={v}"]
-        args.append(str(context_path))
+        args = _build_args(
+            tag,
+            context,
+            dockerfile=dockerfile,
+            build_args=build_args,
+            no_cache=no_cache,
+            platform=platform,
+        )
+        safe_tag = args[2]
         with self._heavy.slot():
             proc = self._run(
                 args,
@@ -853,7 +898,7 @@ class DockerClient:
             output, truncated = _truncate(cleaned, 30_000, keep="tail")
             return {
                 "ok": True,
-                "message": f"Imagem '{tag}' construída com sucesso.",
+                "message": f"Imagem '{safe_tag}' construída com sucesso.",
                 "output": output,
                 "truncated": bool(proc.stdout_truncated or truncated),
             }

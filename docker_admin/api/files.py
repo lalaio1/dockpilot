@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import logging
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 
 from .. import container_files as cf
 from ..docker_client import DockerError
+from .containers import _container_lock
 
 router = APIRouter(prefix="/api/containers", tags=["container-files"])
 logger = logging.getLogger("dockpilot.files")
@@ -62,6 +64,119 @@ class ArchivePayload(BaseModel):
         return normalized
 
 
+class CreateEntryPayload(BaseModel):
+    path: str = Field(min_length=1)
+    type: Literal["file", "dir"] = "file"
+    content: str = ""
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Caminho inválido.")
+        try:
+            normalized = cf._normalize_mutation_path(
+                value, allow_root=False, label="Caminho"
+            )
+            cf.validate_filename(cf.basename(normalized))
+            return normalized
+        except DockerError as exc:
+            raise ValueError(exc.message) from exc
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Conteúdo inválido.")
+        if "\x00" in value:
+            raise ValueError("O conteúdo contém caracteres inválidos (byte nulo).")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_directory_content(self) -> "CreateEntryPayload":
+        if self.type == "dir" and self.content:
+            raise ValueError("Um diretório não pode ser criado com conteúdo.")
+        return self
+
+
+class RenameEntryPayload(BaseModel):
+    path: str = Field(min_length=1)
+    new_name: str = Field(min_length=1)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Caminho inválido.")
+        try:
+            return cf._normalize_mutation_path(
+                value, allow_root=False, label="Caminho"
+            )
+        except DockerError as exc:
+            raise ValueError(exc.message) from exc
+
+    @field_validator("new_name")
+    @classmethod
+    def _validate_new_name(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Nome de arquivo inválido.")
+        try:
+            return cf.validate_filename(value)
+        except DockerError as exc:
+            raise ValueError(exc.message) from exc
+
+
+def _validate_mutation_paths(value: list[str]) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError("Lista de caminhos inválida.")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("Cada caminho deve ser um texto.")
+        try:
+            norm = cf._normalize_mutation_path(
+                item, allow_root=False, label="Caminho"
+            )
+        except DockerError as exc:
+            raise ValueError(exc.message) from exc
+        if norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+    return normalized
+
+
+class MoveEntriesPayload(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=cf.MAX_MUTATION_SELECTION)
+    destination: str = Field(min_length=1)
+
+    @field_validator("paths")
+    @classmethod
+    def _validate_paths(cls, value: list[str]) -> list[str]:
+        return _validate_mutation_paths(value)
+
+    @field_validator("destination")
+    @classmethod
+    def _validate_destination(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Destino inválido.")
+        try:
+            return cf._normalize_mutation_path(
+                value, allow_root=True, label="Destino"
+            )
+        except DockerError as exc:
+            raise ValueError(exc.message) from exc
+
+
+class DeleteEntriesPayload(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=cf.MAX_MUTATION_SELECTION)
+
+    @field_validator("paths")
+    @classmethod
+    def _validate_paths(cls, value: list[str]) -> list[str]:
+        return _validate_mutation_paths(value)
+
+
 def _content_disposition(filename: str) -> str:
     fallback = "".join(
         ch if 32 <= ord(ch) < 127 and ch not in '"\\' else "_" for ch in filename
@@ -83,7 +198,43 @@ def preview_file(name: str, path: str = Query(...)) -> dict:
 
 @router.put("/{name}/files/content")
 def save_file_content(name: str, payload: FileContentPayload) -> dict:
-    return cf.write_text_file(name, payload.path, payload.content)
+    with _container_lock(name):
+        return cf.write_text_file(name, payload.path, payload.content)
+
+
+@router.post("/{name}/files/create")
+def create_entry(name: str, payload: CreateEntryPayload) -> dict:
+    with _container_lock(name):
+        return cf.create_entry(name, payload.path, payload.type, payload.content)
+
+
+@router.post("/{name}/files/rename")
+def rename_entry(name: str, payload: RenameEntryPayload) -> dict:
+    with _container_lock(name):
+        return cf.rename_entry(name, payload.path, payload.new_name)
+
+
+@router.post("/{name}/files/move")
+def move_entries(name: str, payload: MoveEntriesPayload) -> dict:
+    with _container_lock(name):
+        return cf.move_entries(name, payload.paths, payload.destination)
+
+
+@router.post("/{name}/files/delete")
+def delete_entries(name: str, payload: DeleteEntriesPayload) -> dict:
+    with _container_lock(name):
+        return cf.delete_entry(name, payload.paths)
+
+
+@router.delete("/{name}/files")
+def delete_entries_query(
+    name: str,
+    path: list[str] | None = Query(default=None),
+    paths: list[str] | None = Query(default=None),
+) -> dict:
+    combined = [*(paths or []), *(path or [])]
+    with _container_lock(name):
+        return cf.delete_entry(name, combined)
 
 
 @router.get("/{name}/files/download")

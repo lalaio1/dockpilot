@@ -72,6 +72,8 @@ def describe_action(method: str, path: str) -> tuple[str, str]:
         if len(parts) == 5 and parts[3] == "action" and verb == "POST":
             action = _clean_text(parts[4], limit=64, decode=True).lower()
             return f"container.{action or 'action'}", name
+        if len(parts) == 4 and parts[3] == "files" and verb == "DELETE":
+            return "container.file.delete", name
         if len(parts) == 5 and parts[3] == "files":
             sub = _clean_text(parts[4], limit=64, decode=True).lower()
             if sub == "content" and verb == "PUT":
@@ -80,6 +82,14 @@ def describe_action(method: str, path: str) -> tuple[str, str]:
                 return "container.file.upload", name
             if sub == "archive" and verb == "POST":
                 return "container.file.archive", name
+            if sub == "create" and verb == "POST":
+                return "container.file.create", name
+            if sub == "rename" and verb == "POST":
+                return "container.file.rename", name
+            if sub == "move" and verb == "POST":
+                return "container.file.move", name
+            if sub == "delete" and verb == "POST":
+                return "container.file.delete", name
             return f"container.file.{sub or verb.lower()}", name
         return f"container.{verb.lower()}", name
     if len(parts) >= 2 and parts[1] == "system":
@@ -93,6 +103,9 @@ def describe_action(method: str, path: str) -> tuple[str, str]:
             return "audit.clear", "audit"
         return f"system.{verb.lower()}", "system"
     if len(parts) >= 2 and parts[1] == "images":
+        if len(parts) == 4 and parts[3] == "stream" and verb == "POST":
+            action = _clean_text(parts[2], limit=64, decode=True).lower()
+            return f"image.{action or 'action'}", "images"
         if len(parts) == 3 and verb == "POST":
             action = _clean_text(parts[2], limit=64, decode=True).lower()
             return f"image.{action or 'action'}", "images"
@@ -270,6 +283,183 @@ class AuditLog:
 
 
 audit_log = AuditLog()
+
+AUTH_ACTIONS = frozenset(
+    {
+        "auth.login",
+        "auth.login.failed",
+        "auth.login.blocked",
+        "auth.logout",
+    }
+)
+_AUTH_DEFAULT_PATHS = {
+    "auth.login": "/api/auth/login",
+    "auth.login.failed": "/api/auth/login",
+    "auth.login.blocked": "/api/auth/login",
+    "auth.logout": "/api/auth/logout",
+}
+MAX_AUTH_ACTOR_LENGTH = 128
+MAX_AUTH_REASON_LENGTH = 64
+MAX_USER_AGENT_LENGTH = 256
+
+
+def _load_audit_settings() -> tuple[bool, int]:
+    store = None
+    try:
+        from .api import system as system_api
+
+        store = getattr(system_api, "settings_store", None)
+    except Exception:
+        store = None
+    if store is None:
+        try:
+            from . import runtime
+
+            store = runtime.settings_store
+        except Exception:
+            return True, 1000
+    try:
+        settings = store.load()
+        return bool(settings.audit_enabled), int(settings.audit_max_entries)
+    except Exception:
+        return True, 1000
+
+
+def _request_client_host(request: Any) -> str:
+    client = getattr(request, "client", None)
+    return str(getattr(client, "host", "") or "") if client is not None else ""
+
+
+def _request_header(request: Any, name: str) -> str:
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        return str(headers.get(name, "") or "")
+    except Exception:
+        return ""
+
+
+def _request_path(request: Any) -> str:
+    url = getattr(request, "url", None)
+    return str(getattr(url, "path", "") or "") if url is not None else ""
+
+
+def build_auth_entry(
+    action: str,
+    *,
+    status: int = 0,
+    outcome: str | None = None,
+    actor: str = "",
+    remote: str = "",
+    target: str = "",
+    reason: str = "",
+    path: str = "",
+    method: str = "POST",
+    user_agent: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    clean_action = _clean_text(action, limit=64)
+    clean_path = _clean_path(path or _AUTH_DEFAULT_PATHS.get(clean_action, ""))
+    clean_path = clean_path.split("?", 1)[0].split("#", 1)[0]
+    verb = str(method or "POST").upper()[:16]
+    try:
+        code = int(status or 0)
+    except (TypeError, ValueError):
+        code = 0
+    if outcome is None:
+        if clean_action in ("auth.login", "auth.logout") and 200 <= code < 400:
+            clean_outcome = "success"
+        else:
+            clean_outcome = "error"
+    else:
+        clean_outcome = "success" if str(outcome).strip().lower() == "success" else "error"
+    entry: dict[str, Any] = {
+        "timestamp": _now_iso(now),
+        "action": clean_action,
+        "method": verb,
+        "path": clean_path,
+        "target": _clean_text(target, limit=MAX_TARGET_LENGTH),
+        "status": code,
+        "outcome": clean_outcome,
+        "actor": _clean_text(actor, limit=MAX_AUTH_ACTOR_LENGTH),
+    }
+    cleaned_remote = _clean_text(remote, limit=128)
+    if cleaned_remote:
+        entry["remote"] = cleaned_remote
+    cleaned_reason = _clean_text(reason, limit=MAX_AUTH_REASON_LENGTH)
+    if cleaned_reason:
+        entry["reason"] = cleaned_reason
+    cleaned_user_agent = _clean_text(user_agent, limit=MAX_USER_AGENT_LENGTH)
+    if cleaned_user_agent:
+        entry["user_agent"] = cleaned_user_agent
+    return entry
+
+
+def record_auth_event(
+    action: str,
+    *,
+    request: Any = None,
+    status: int = 0,
+    outcome: str | None = None,
+    actor: str = "",
+    remote: str = "",
+    target: str = "",
+    reason: str = "",
+    path: str = "",
+    method: str | None = None,
+    enabled: bool | None = None,
+    max_entries: int | None = None,
+    log: AuditLog | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Registra um evento explícito de autenticação sem credenciais/sessão."""
+    try:
+        if enabled is None or max_entries is None:
+            settings_enabled, settings_max_entries = _load_audit_settings()
+            if enabled is None:
+                enabled = settings_enabled
+            if max_entries is None:
+                max_entries = settings_max_entries
+        if not enabled:
+            return None
+        clean_action = _clean_text(action, limit=64)
+        if not clean_action:
+            return None
+        resolved_path = path
+        if not resolved_path and request is not None:
+            resolved_path = _request_path(request)
+        if not resolved_path:
+            resolved_path = _AUTH_DEFAULT_PATHS.get(clean_action, "")
+        resolved_method = method
+        if resolved_method is None:
+            resolved_method = getattr(request, "method", None) if request is not None else None
+        resolved_remote = remote
+        if not resolved_remote and request is not None:
+            resolved_remote = _request_client_host(request)
+        resolved_user_agent = _request_header(request, "user-agent") if request is not None else ""
+        entry = build_auth_entry(
+            clean_action,
+            status=status,
+            outcome=outcome,
+            actor=actor,
+            remote=resolved_remote,
+            target=target,
+            reason=reason,
+            path=resolved_path,
+            method=resolved_method or "POST",
+            user_agent=resolved_user_agent,
+            now=now,
+        )
+        target_log = log if log is not None else audit_log
+        target_log.record(entry, max_entries=max_entries if max_entries is not None else 1000)
+        return entry
+    except Exception as exc:
+        logger.warning(
+            "Falha ao registrar evento de autenticação na auditoria (%s).",
+            type(exc).__name__,
+        )
+        return None
 
 
 def record_request(

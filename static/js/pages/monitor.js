@@ -16,9 +16,36 @@ import {
   hasOpenOverlay,
 } from "../ui.js";
 import { formatBytes, safeInt } from "../utils.js";
-import { gauge, lineChart } from "../charts.js";
+import { gauge, lineChart, sparkline } from "../charts.js";
 
 const MAX_HISTORY = 40;
+
+const ALERT_META = {
+  unhealthy: {
+    label: "Unhealthy",
+    iconName: "alert-triangle",
+    title: "Container não saudável (healthcheck falhando)",
+    badgeClass: "monitor-badge monitor-badge-unhealthy",
+    chipClass: "monitor-chip monitor-chip-unhealthy",
+  },
+  restarting: {
+    label: "Reiniciando",
+    iconName: "rotate-cw",
+    title: "Container em processo de reinício",
+    badgeClass: "monitor-badge monitor-badge-restarting",
+    chipClass: "monitor-chip monitor-chip-restarting",
+  },
+};
+
+const STATE_LABELS = {
+  running: "Em execução",
+  restarting: "Reiniciando",
+  paused: "Pausado",
+  exited: "Parado",
+  created: "Criado",
+  dead: "Morto",
+  removing: "Removendo",
+};
 
 function fmtTime(date) {
   try {
@@ -65,6 +92,7 @@ export async function monitorPage(ctx) {
     netRx: [],
     netTx: [],
   };
+  const containerHistory = new Map();
   let lastStats = null;
 
   pageEl.innerHTML = `
@@ -88,6 +116,7 @@ export async function monitorPage(ctx) {
       </div>
       <div class="monitor-host-chips" id="monitor-host-chips"></div>
     </div>
+    <div id="monitor-alerts" class="monitor-alerts" role="alert" aria-live="polite" hidden></div>
     <div id="monitor-dashboard">
       <div class="loading-block"><span class="spinner"></span> Consultando métricas dos containers…</div>
     </div>
@@ -99,6 +128,7 @@ export async function monitorPage(ctx) {
   const liveText = pageEl.querySelector("#monitor-live-text");
   const liveDot = pageEl.querySelector("#monitor-dot");
   const hostChipsEl = pageEl.querySelector("#monitor-host-chips");
+  const alertsEl = pageEl.querySelector("#monitor-alerts");
 
   function sampleFrom(stats, now) {
     const containers = Array.isArray(stats?.containers) ? stats.containers : [];
@@ -137,6 +167,113 @@ export async function monitorPage(ctx) {
     }
   }
 
+  function finiteNumber(value, fallback = 0) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function containerKey(c) {
+    const name = String(c?.name || "").trim().replace(/^\/+/, "");
+    if (name) return name.toLowerCase();
+    return String(c?.id || "").trim().toLowerCase();
+  }
+
+  function containerAlerts(c) {
+    const flags = new Set();
+    if (Array.isArray(c?.alerts)) {
+      for (const raw of c.alerts) {
+        const code = String(raw || "").trim().toLowerCase();
+        if (ALERT_META[code]) flags.add(code);
+      }
+    }
+    const text = `${c?.state || ""} ${c?.status || ""} ${c?.health || ""}`.toLowerCase();
+    if (text.includes("unhealthy")) flags.add("unhealthy");
+    if (text.includes("restarting")) flags.add("restarting");
+    return ["unhealthy", "restarting"].filter((code) => flags.has(code));
+  }
+
+  function recordContainerHistory(containers) {
+    const list = Array.isArray(containers) ? containers : [];
+    const activeKeys = new Set();
+    for (const c of list) {
+      if (!c || typeof c !== "object") continue;
+      const key = containerKey(c);
+      if (!key) continue;
+      activeKeys.add(key);
+      let entry = containerHistory.get(key);
+      if (!entry) {
+        entry = { cpu: [], mem: [], netRx: [], netTx: [] };
+        containerHistory.set(key, entry);
+      }
+      entry.cpu.push(Math.max(0, finiteNumber(c.cpu_percent)));
+      entry.mem.push(clampPercent(c.mem_percent));
+      entry.netRx.push(Math.max(0, finiteNumber(c.net_rx)));
+      entry.netTx.push(Math.max(0, finiteNumber(c.net_tx)));
+      for (const series of [entry.cpu, entry.mem, entry.netRx, entry.netTx]) {
+        if (series.length > MAX_HISTORY) series.splice(0, series.length - MAX_HISTORY);
+      }
+    }
+    for (const key of containerHistory.keys()) {
+      if (!activeKeys.has(key)) containerHistory.delete(key);
+    }
+  }
+
+  function containerHistoryEntry(c) {
+    return containerHistory.get(containerKey(c)) || { cpu: [], mem: [], netRx: [], netTx: [] };
+  }
+
+  function stateLabel(state) {
+    const key = String(state || "").trim().toLowerCase();
+    return STATE_LABELS[key] || key || "Desconhecido";
+  }
+
+  function alertBadgesHtml(alerts) {
+    return alerts.map((code) => {
+      const meta = ALERT_META[code];
+      if (!meta) return "";
+      return `<span class="badge ${meta.badgeClass}" title="${escapeHtml(meta.title)}">${icon(meta.iconName, 11)} ${escapeHtml(meta.label)}</span>`;
+    }).join("");
+  }
+
+  function renderAlerts(containers) {
+    if (!alertsEl) return;
+    const flagged = (Array.isArray(containers) ? containers : [])
+      .map((c) => ({ name: String(c?.name || c?.id || "?"), alerts: containerAlerts(c) }))
+      .filter((item) => item.alerts.length);
+    if (!flagged.length) {
+      alertsEl.hidden = true;
+      alertsEl.innerHTML = "";
+      return;
+    }
+    const unhealthy = flagged.filter((item) => item.alerts.includes("unhealthy")).length;
+    const restarting = flagged.filter((item) => item.alerts.includes("restarting")).length;
+    const summary = [];
+    if (unhealthy) summary.push(`${unhealthy} unhealthy`);
+    if (restarting) summary.push(`${restarting} reiniciando`);
+    const visible = flagged.slice(0, 12);
+    const extra = flagged.length - visible.length;
+    const chips = visible.map((item) => {
+      const flags = item.alerts.map((code) => {
+        const meta = ALERT_META[code];
+        return `<span class="monitor-alert-chip-flag ${meta.chipClass}">${escapeHtml(meta.label)}</span>`;
+      }).join(" ");
+      return `<span class="monitor-alert-chip">${escapeHtml(item.name)} ${flags}</span>`;
+    }).join("");
+    const extraChip = extra > 0
+      ? `<span class="monitor-alert-chip monitor-alert-chip-extra">+${escapeHtml(extra)} outro(s)</span>`
+      : "";
+    alertsEl.hidden = false;
+    alertsEl.innerHTML = `
+      <div class="monitor-alert-banner">
+        <div class="monitor-alert-icon">${icon("alert-triangle", 18)}</div>
+        <div class="monitor-alert-body">
+          <strong>Atenção: ${escapeHtml(summary.join(" · "))}</strong>
+          <p>Containers unhealthy ou em reinício contínuo precisam de verificação.</p>
+          <div class="monitor-alert-names">${chips}${extraChip}</div>
+        </div>
+      </div>`;
+  }
+
   function renderHostChips(host, ts) {
     const items = [];
     if (host?.cpus) items.push(`<span class="tag-chip">${icon("cpu", 12)} ${escapeHtml(safeInt(host.cpus))} CPUs</span>`);
@@ -160,20 +297,48 @@ export async function monitorPage(ctx) {
   }
 
   function containerRowHtml(c) {
+    const alerts = containerAlerts(c);
     const name = escapeHtml(c.name || "?");
-    const cpu = Math.max(0, Number(c.cpu_percent) || 0);
+    const cpu = Math.max(0, finiteNumber(c.cpu_percent));
     const memPct = clampPercent(c.mem_percent);
-    const memUsed = Number(c.mem_used) || 0;
-    const memLimit = Number(c.mem_limit) || 0;
+    const memUsed = Math.max(0, finiteNumber(c.mem_used));
+    const memLimit = Math.max(0, finiteNumber(c.mem_limit));
+    const netRx = Math.max(0, finiteNumber(c.net_rx));
+    const netTx = Math.max(0, finiteNumber(c.net_tx));
+    const blockRead = Math.max(0, finiteNumber(c.block_read));
+    const blockWrite = Math.max(0, finiteNumber(c.block_write));
     const pids = safeInt(c.pids, 0);
+    const state = String(c.state || "").trim().toLowerCase();
+    const hist = containerHistoryEntry(c);
+    const rowClass = [
+      "monitor-row",
+      alerts.length ? "monitor-row-alert" : "",
+      alerts.includes("unhealthy") ? "monitor-row-unhealthy" : "",
+      alerts.includes("restarting") ? "monitor-row-restarting" : "",
+    ].filter(Boolean).join(" ");
+    const badges = [];
+    if (alerts.length) badges.push(alertBadgesHtml(alerts));
+    if (state && state !== "running" && !alerts.includes("restarting")) {
+      badges.push(`<span class="badge badge-slate monitor-state-badge">${escapeHtml(stateLabel(state))}</span>`);
+    }
+    const alertDescription = alerts.length
+      ? `<span class="sr-only"> Alerta: ${escapeHtml(alerts.map((code) => ALERT_META[code]?.label || code).join(", "))}.</span>`
+      : "";
+    const avatarClass = alerts.length ? "avatar avatar-alert" : "avatar avatar-running";
+    const avatarIcon = alerts.includes("unhealthy")
+      ? "alert-triangle"
+      : alerts.includes("restarting")
+        ? "rotate-cw"
+        : "box";
     return `
-      <tr data-name="${name}" data-testid="monitor-row">
+      <tr class="${rowClass}" data-name="${name}" data-testid="monitor-row" data-alerts="${escapeHtml(alerts.join(" "))}">
         <td>
           <div class="cell-main">
-            <div class="avatar avatar-running">${icon("box", 16)}</div>
+            <div class="${avatarClass}">${icon(avatarIcon, 16)}</div>
             <div style="min-width:0">
-              <div class="cell-title" style="font-size:12.8px">${name}</div>
-              <div class="cell-sub"><span class="mono">${escapeHtml((c.id || "").slice(0, 12))}</span></div>
+              <div class="cell-title" style="font-size:12.8px">${name}${alertDescription}</div>
+              <div class="cell-sub"><span class="mono">${escapeHtml(String(c.id || "").slice(0, 12))}</span></div>
+              ${badges.length ? `<div class="monitor-row-badges">${badges.join("")}</div>` : ""}
             </div>
           </div>
         </td>
@@ -181,6 +346,7 @@ export async function monitorPage(ctx) {
           <div class="meter-cell">
             <span class="meter-value">${cpu.toFixed(1).replace(".", ",")}%</span>
             <div class="meter-track"><div class="meter-fill" style="width:${clampPercent(cpu).toFixed(1)}%"></div></div>
+            <div class="monitor-spark-wrap" title="Histórico recente de CPU">${sparkline(hist.cpu, { color: "var(--accent)", width: 112, height: 26, max: 100 })}</div>
           </div>
         </td>
         <td>
@@ -188,18 +354,23 @@ export async function monitorPage(ctx) {
             <span class="meter-value">${escapeHtml(formatBytes(memUsed))} <span class="dim">/ ${escapeHtml(formatBytes(memLimit))}</span></span>
             <div class="meter-track"><div class="meter-fill purple" style="width:${memPct.toFixed(1)}%"></div></div>
             <span class="hint">${memPct.toFixed(1).replace(".", ",")}% do limite</span>
+            <div class="monitor-spark-wrap" title="Histórico recente de memória">${sparkline(hist.mem, { color: "var(--purple)", width: 112, height: 26, max: 100 })}</div>
           </div>
         </td>
         <td class="nowrap">
           <div class="cell-stack" style="gap:2px">
-            <span class="mono" style="font-size:11.5px;color:#7fd4e8">↓ ${escapeHtml(formatBytes(c.net_rx))}</span>
-            <span class="mono" style="font-size:11.5px;color:#8be0b2">↑ ${escapeHtml(formatBytes(c.net_tx))}</span>
+            <span class="mono" style="font-size:11.5px;color:#7fd4e8">↓ ${escapeHtml(formatBytes(netRx))}</span>
+            <span class="mono" style="font-size:11.5px;color:#8be0b2">↑ ${escapeHtml(formatBytes(netTx))}</span>
+            <div class="monitor-net-sparks">
+              <span class="monitor-spark-wrap" title="Tendência de rede recebida">${sparkline(hist.netRx, { color: "var(--cyan)", width: 72, height: 20 })}</span>
+              <span class="monitor-spark-wrap" title="Tendência de rede enviada">${sparkline(hist.netTx, { color: "var(--green)", width: 72, height: 20 })}</span>
+            </div>
           </div>
         </td>
         <td class="nowrap">
           <div class="cell-stack" style="gap:2px">
-            <span class="mono" style="font-size:11.5px">L ${escapeHtml(formatBytes(c.block_read))}</span>
-            <span class="mono" style="font-size:11.5px">E ${escapeHtml(formatBytes(c.block_write))}</span>
+            <span class="mono" style="font-size:11.5px">L ${escapeHtml(formatBytes(blockRead))}</span>
+            <span class="mono" style="font-size:11.5px">E ${escapeHtml(formatBytes(blockWrite))}</span>
           </div>
         </td>
         <td class="nowrap"><span class="badge badge-slate">${escapeHtml(pids)} PID(s)</span></td>
@@ -253,10 +424,15 @@ export async function monitorPage(ctx) {
     const containers = Array.isArray(stats?.containers) ? stats.containers : [];
     const cpus = Math.max(1, safeInt(host.cpus, 1));
     const running = containers.length;
-    const infoRunning = safeInt(host.containers_running, running);
+    const stateRunning = containers.filter((c) => {
+      const state = String(c?.state || "").trim().toLowerCase();
+      return !state || state === "running";
+    }).length;
+    const infoRunning = safeInt(host.containers_running, stateRunning);
     const infoPaused = safeInt(host.containers_paused, 0);
     const infoStopped = safeInt(host.containers_stopped, 0);
     const totalKnown = Math.max(running, infoRunning + infoPaused + infoStopped);
+    renderAlerts(containers);
     const activePct = totalKnown > 0 ? clampPercent((infoRunning / totalKnown) * 100) : 0;
 
     const topHtml = `
@@ -324,6 +500,17 @@ export async function monitorPage(ctx) {
       labels: history.labels,
       format: "bytes",
     });
+
+    const focused = document.activeElement;
+    const focusSnapshot = focused && dashEl.contains(focused)
+      && (focused.id === "monitor-search" || focused.id === "monitor-sort")
+      ? {
+          id: focused.id,
+          start: typeof focused.selectionStart === "number" ? focused.selectionStart : null,
+          end: typeof focused.selectionEnd === "number" ? focused.selectionEnd : null,
+          direction: focused.selectionDirection || "none",
+        }
+      : null;
 
     dashEl.innerHTML = `
       ${topHtml}
@@ -394,6 +581,25 @@ export async function monitorPage(ctx) {
       renderTable();
     });
     renderTable();
+    if (focusSnapshot) {
+      const next = pageEl.querySelector(`#${focusSnapshot.id}`);
+      if (next) {
+        try {
+          next.focus({ preventScroll: true });
+          if (
+            focusSnapshot.start !== null
+            && focusSnapshot.end !== null
+            && typeof next.setSelectionRange === "function"
+          ) {
+            next.setSelectionRange(
+              focusSnapshot.start,
+              focusSnapshot.end,
+              focusSnapshot.direction
+            );
+          }
+        } catch { /* foco/seleção podem não ser suportados */ }
+      }
+    }
   }
 
   function renderError(box = dashEl) {
@@ -452,6 +658,7 @@ export async function monitorPage(ctx) {
       const now = stats?.timestamp ? new Date(stats.timestamp) : new Date();
       const sample = sampleFrom(stats, Number.isNaN(now.getTime()) ? new Date() : now);
       lastStats = stats;
+      recordContainerHistory(Array.isArray(stats?.containers) ? stats.containers : []);
       hasData = true;
       pushHistory(sample);
       renderHostChips(stats?.host || {}, stats?.timestamp || now.toISOString());

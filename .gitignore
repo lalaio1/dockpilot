@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+.venv*/
+
+# Runtime data (credenciais, auditoria, uploads etc.)
+data/
+
+# Estado local do instalador/wrapper
+.auto-update
+.update-check
+.update-check.*

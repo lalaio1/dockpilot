@@ -26,6 +26,10 @@ const crumbEl = document.getElementById("topbar-crumb");
 const refreshBtn = document.getElementById("topbar-refresh");
 const newBtn = document.getElementById("topbar-new");
 const searchBtn = document.getElementById("topbar-search");
+const topbarUpdateEl = document.getElementById("topbar-update");
+const topbarUpdateLabel = document.getElementById("topbar-update-label");
+const sidebarVersionEl = document.getElementById("sidebar-version-text");
+const DEFAULT_UPDATE_URL = "https://github.com/lalaio1/dockpilot/releases";
 
 const routes = [
   { re: /^\/?$/, nav: "dashboard", crumb: "Visão geral", title: "Visão geral", page: dashboardPage },
@@ -134,6 +138,60 @@ function setBadge(id, value) {
   el.classList.remove("hidden");
 }
 
+function setSidebarVersion(version) {
+  const value = String(version || "").trim().replace(/^v/i, "");
+  if (!sidebarVersionEl || !value) return;
+  sidebarVersionEl.textContent = `DockPilot v${value}`;
+}
+
+function safeUpdateUrl(url) {
+  try {
+    const parsed = new URL(String(url || ""), window.location.origin);
+    if (parsed.protocol === "https:" && (parsed.hostname === "github.com" || parsed.hostname === "www.github.com")) {
+      return parsed.href;
+    }
+  } catch { /* URL inválida — usa fallback */ }
+  return DEFAULT_UPDATE_URL;
+}
+
+function applyUpdateStatus(status) {
+  if (!status || typeof status !== "object") return;
+  if (status.current_version) setSidebarVersion(status.current_version);
+  appState.updateInfo = status;
+  if (!topbarUpdateEl) return;
+  if (status.update_available && status.latest_version) {
+    const latest = String(status.latest_version).trim().replace(/^v/i, "");
+    topbarUpdateEl.href = safeUpdateUrl(status.release_url);
+    topbarUpdateEl.title = `Nova versão v${latest} disponível. Clique para ver a release.`;
+    if (topbarUpdateLabel) topbarUpdateLabel.textContent = `Atualização v${latest}`;
+    topbarUpdateEl.dataset.version = latest;
+    topbarUpdateEl.classList.remove("hidden");
+    try {
+      const key = `dockpilot:update-notified:${latest}`;
+      if (window.sessionStorage.getItem(key) !== "1") {
+        window.sessionStorage.setItem(key, "1");
+        toast(`Nova versão v${latest} disponível.`, "info", {
+          hint: "Abra Configurações para ver os detalhes da atualização.",
+          duration: 7000,
+        });
+      }
+    } catch { /* sessionStorage indisponível */ }
+  } else {
+    topbarUpdateEl.classList.add("hidden");
+    topbarUpdateEl.removeAttribute("data-version");
+  }
+}
+
+async function refreshUpdateStatus({ force = false } = {}) {
+  try {
+    const status = await api.system.update(force);
+    applyUpdateStatus(status);
+    return status;
+  } catch {
+    return null;
+  }
+}
+
 function updateDockerPill(data) {
   const pill = document.getElementById("docker-pill");
   const title = document.getElementById("docker-pill-title");
@@ -168,6 +226,7 @@ async function refreshChrome() {
   try {
     const data = await api.system.overview();
     appState.overview = data;
+    if (data?.app?.version) setSidebarVersion(data.app.version);
     updateDockerPill(data);
     return data;
   } catch (error) {
@@ -328,6 +387,7 @@ document.getElementById("docker-pill")?.addEventListener("click", async () => {
 
 window.addEventListener("hashchange", handleRoute);
 window.addEventListener("resize", closeMenu);
+window.addEventListener("dockpilot:update", (event) => applyUpdateStatus(event.detail));
 
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
@@ -468,6 +528,7 @@ async function boot() {
   await refreshAuthUi();
   await refreshChrome();
   await handleRoute();
+  void refreshUpdateStatus();
 }
 
 boot();

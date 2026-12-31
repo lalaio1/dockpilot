@@ -1,0 +1,673 @@
+#!/bin/sh
+# dockpilot — CLI/wrapper do DockPilot para Linux (POSIX sh, sem segredos).
+# Instalado por install.sh (placeholder @INSTALL_DIR@ substituído) ou
+# executado diretamente em <repo>/scripts/dockpilot.
+# dockpilot-wrapper
+set -u
+
+DOCKPILOT_EMBEDDED_DIR="@INSTALL_DIR@"
+
+usage() {
+  cat <<'EOF'
+Uso: dockpilot [comando] [opções]
+
+Comandos:
+  (sem comando) | start [args]   Inicia o DockPilot (foreground; repassa args ao app.py)
+  stop                           Encerra a instância em execução e o túnel associado
+  update                         Atualiza via git pull --ff-only e reinstala dependências se preciso
+  status                         Mostra versão, diretório, auto-update e estado da instância
+  auto-update on|off|status      Ativa/desativa o auto-update persistido
+  version | --version | -V       Mostra a versão instalada
+  help | --help | -h             Mostra esta ajuda
+
+Opções repassadas ao app (com start ou sem subcomando):
+  --host, --port, --tunnel, --auth, --auth-file, --reload, --allow-insecure, --stop
+
+Ambiente:
+  DOCKPILOT_DIR=...              Diretório do repositório/instalação (sobrepõe o embutido)
+  DOCKPILOT_HOME=...             Alternativa ao diretório embutido quando este não existe
+  DOCKPILOT_AUTO_UPDATE=1|0      Sobrescreve o auto-update persistido
+  DOCKPILOT_UPDATE_CHECK=0       Desativa a consulta de nova release no GitHub
+  DOCKPILOT_UPDATE_TIMEOUT=15    Timeout (s) de git fetch/pull (auto-update: 15; "update": 20)
+  DOCKPILOT_UPDATE_CHECK_TTL=21600  TTL (s) do cache de verificação de release
+  DOCKPILOT_UPDATE_CHECK_TIMEOUT=3  Timeout (s) da consulta ao GitHub
+  DOCKPILOT_UPDATE_REPO=owner/repo  Repositório para consulta de releases
+  DOCKPILOT_PYTHON=...           Python >= 3.11 a usar (padrão: .venv ou python3)
+
+Exemplos:
+  dockpilot                      # inicia em http://127.0.0.1:8765
+  dockpilot start --tunnel       # inicia com túnel HTTPS do Cloudflare
+  dockpilot start --port 9000
+  dockpilot stop
+  dockpilot update
+  dockpilot status
+EOF
+}
+
+fail() {
+  printf 'dockpilot: %s\n' "$*" >&2
+  exit 1
+}
+
+warn() {
+  printf 'dockpilot: aviso: %s\n' "$*" >&2
+}
+
+# ---------------------------------------------------------------------------
+# Resolução do diretório do DockPilot
+# ---------------------------------------------------------------------------
+resolve_dir() {
+  _candidate=""
+  _from_env=no
+  if [ -n "${DOCKPILOT_DIR:-}" ]; then
+    _candidate="$DOCKPILOT_DIR"
+    _from_env=yes
+  else
+    case "$DOCKPILOT_EMBEDDED_DIR" in
+      ''|@*@) ;;
+      *)
+        if [ -d "$DOCKPILOT_EMBEDDED_DIR" ]; then
+          _candidate="$DOCKPILOT_EMBEDDED_DIR"
+        fi
+        ;;
+    esac
+    if [ -z "$_candidate" ] && [ -n "${DOCKPILOT_HOME:-}" ] && [ -d "$DOCKPILOT_HOME" ]; then
+      _candidate="$DOCKPILOT_HOME"
+    fi
+    if [ -z "$_candidate" ]; then
+      _self="$0"
+      if command -v readlink >/dev/null 2>&1; then
+        _resolved=$(readlink -f -- "$_self" 2>/dev/null || printf '%s' "$_self")
+      else
+        _resolved="$_self"
+      fi
+      _sdir=$(CDPATH= cd -- "$(dirname -- "$_resolved")" 2>/dev/null && pwd) || _sdir=""
+      if [ -n "$_sdir" ]; then
+        if [ -f "$_sdir/../app.py" ] && [ -f "$_sdir/../requirements.txt" ]; then
+          _candidate=$(CDPATH= cd -- "$_sdir/.." && pwd)
+        elif [ -f "$_sdir/app.py" ] && [ -f "$_sdir/requirements.txt" ]; then
+          _candidate="$_sdir"
+        fi
+      fi
+    fi
+  fi
+
+  if [ -z "$_candidate" ] || [ ! -d "$_candidate" ]; then
+    fail "diretório do DockPilot não encontrado${_candidate:+: $_candidate}. Rode install.sh novamente ou defina DOCKPILOT_DIR."
+  fi
+
+  DOCKPILOT_DIR=$(CDPATH= cd -- "$_candidate" 2>/dev/null && pwd) || fail "não foi possível acessar $_candidate"
+  if [ ! -f "$DOCKPILOT_DIR/app.py" ] || [ ! -f "$DOCKPILOT_DIR/run.py" ]; then
+    if [ "$_from_env" = yes ]; then
+      fail "DOCKPILOT_DIR=$DOCKPILOT_DIR não parece uma instalação do DockPilot (app.py/run.py ausentes)."
+    fi
+    fail "instalação do DockPilot incompleta em $DOCKPILOT_DIR (app.py/run.py ausentes). Reinstale com install.sh."
+  fi
+  AUTO_UPDATE_FILE="$DOCKPILOT_DIR/.auto-update"
+  UPDATE_CACHE_FILE="$DOCKPILOT_DIR/.update-check"
+}
+
+# ---------------------------------------------------------------------------
+# Utilidades
+# ---------------------------------------------------------------------------
+read_version() {
+  if [ -r "$DOCKPILOT_DIR/VERSION" ]; then
+    _rv=$(head -n 1 "$DOCKPILOT_DIR/VERSION" 2>/dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    _rv=${_rv#v}
+    _rv=${_rv#V}
+    printf '%s' "${_rv:-desconhecida}"
+  else
+    printf '%s' "desconhecida"
+  fi
+}
+
+_normalize_bool() {
+  _nb_lc=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')
+  case "$_nb_lc" in
+    1|true|yes|on|enable|enabled|s|sim) return 0 ;;
+    0|false|no|off|disable|disabled|n|nao|não) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+auto_update_enabled() {
+  if [ -n "${DOCKPILOT_AUTO_UPDATE:-}" ]; then
+    _normalize_bool "$DOCKPILOT_AUTO_UPDATE"
+    _rc=$?
+    if [ "$_rc" -eq 0 ]; then return 0; fi
+    if [ "$_rc" -eq 1 ]; then return 1; fi
+  fi
+  if [ -r "$AUTO_UPDATE_FILE" ]; then
+    _au=$(head -n 1 "$AUTO_UPDATE_FILE" 2>/dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    _normalize_bool "$_au"
+    _rc=$?
+    if [ "$_rc" -eq 0 ]; then return 0; fi
+    if [ "$_rc" -eq 1 ]; then return 1; fi
+  fi
+  return 1
+}
+
+_update_check_enabled() {
+  _uc="${DOCKPILOT_UPDATE_CHECK:-1}"
+  _normalize_bool "$_uc"
+  _rc=$?
+  if [ "$_rc" -eq 1 ]; then return 1; fi
+  return 0
+}
+
+_python_ok() {
+  "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
+}
+
+PY_BIN=""
+ensure_python() {
+  if [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; then
+    return 0
+  fi
+  if [ -x "$DOCKPILOT_DIR/.venv/bin/python" ]; then
+    PY_BIN="$DOCKPILOT_DIR/.venv/bin/python"
+    return 0
+  fi
+  if [ -n "${DOCKPILOT_PYTHON:-}" ]; then
+    if _python_ok "$DOCKPILOT_PYTHON"; then
+      PY_BIN="$DOCKPILOT_PYTHON"
+      return 0
+    fi
+    return 1
+  fi
+  for _cand in python3 python; do
+    if command -v "$_cand" >/dev/null 2>&1 && _python_ok "$_cand"; then
+      PY_BIN=$(command -v "$_cand")
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_with_timeout() {
+  _rw_secs="${1:-15}"
+  shift
+  case "$_rw_secs" in
+    ''|*[!0-9]*|0) _rw_secs=15 ;;
+  esac
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$_rw_secs" "$@"
+    return $?
+  fi
+  _rw_group=no
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" &
+    _rw_pid=$!
+    _rw_group=yes
+  else
+    "$@" &
+    _rw_pid=$!
+  fi
+  (
+    sleep "$_rw_secs"
+    if [ "$_rw_group" = yes ]; then
+      kill -TERM -- "-$_rw_pid" 2>/dev/null || kill -TERM "$_rw_pid" 2>/dev/null || true
+    else
+      kill -TERM "$_rw_pid" 2>/dev/null || true
+    fi
+    sleep 1
+    if [ "$_rw_group" = yes ]; then
+      kill -KILL -- "-$_rw_pid" 2>/dev/null || kill -KILL "$_rw_pid" 2>/dev/null || true
+    else
+      kill -KILL "$_rw_pid" 2>/dev/null || true
+    fi
+  ) &
+  _rw_watch=$!
+  wait "$_rw_pid"
+  _rw_status=$?
+  kill "$_rw_watch" 2>/dev/null || true
+  wait "$_rw_watch" 2>/dev/null || true
+  return "$_rw_status"
+}
+
+run_git() {
+  _rg_secs="$1"
+  shift
+  run_with_timeout "$_rg_secs" env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true \
+    git -C "$DOCKPILOT_DIR" "$@"
+}
+
+_git_timeout() {
+  _gt="${DOCKPILOT_UPDATE_TIMEOUT:-15}"
+  case "$_gt" in
+    ''|*[!0-9]*|0) _gt=15 ;;
+  esac
+  printf '%s' "$_gt"
+}
+
+sync_deps() {
+  _sd_venv="$DOCKPILOT_DIR/.venv"
+  _sd_py="$_sd_venv/bin/python"
+  if [ ! -x "$_sd_py" ]; then
+    if ! ensure_python; then
+      printf 'dockpilot: Python >= 3.11 não encontrado para criar .venv.\n' >&2
+      return 1
+    fi
+    if ! "$PY_BIN" -m venv "$_sd_venv"; then
+      printf 'dockpilot: falha ao criar .venv em %s (instale python3-venv?).\n' "$_sd_venv" >&2
+      return 1
+    fi
+    _sd_py="$_sd_venv/bin/python"
+  fi
+  if [ ! -x "$_sd_py" ]; then
+    printf 'dockpilot: Python da .venv não encontrado em %s.\n' "$_sd_py" >&2
+    return 1
+  fi
+  if ! "$_sd_py" -m pip install --quiet --disable-pip-version-check \
+      --require-hashes -r "$DOCKPILOT_DIR/requirements.txt"; then
+    printf 'dockpilot: falha ao instalar dependências de requirements.txt.\n' >&2
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Notificação de nova release (GitHub API pública, cache com TTL, não fatal)
+# ---------------------------------------------------------------------------
+_valid_version() {
+  _vv="${1:-}"
+  case "$_vv" in
+    ''|*[!0-9.]*|.*|*.|*.*.*.*) return 1 ;;
+  esac
+  _va=${_vv%%.*}
+  _vrest=${_vv#*.}
+  _vb=${_vrest%%.*}
+  _vc=${_vrest#*.}
+  case "$_vb" in ''|*.*) return 1 ;; esac
+  case "$_vc" in ''|*.*) return 1 ;; esac
+  [ -n "$_va" ] && [ -n "$_vb" ] && [ -n "$_vc" ]
+}
+
+_version_gt() {
+  "$PY_BIN" -c 'import sys
+try:
+    a = tuple(int(x) for x in sys.argv[1].split("."))
+    b = tuple(int(x) for x in sys.argv[2].split("."))
+    raise SystemExit(0 if a > b else 1)
+except Exception:
+    raise SystemExit(1)' "$1" "$2"
+}
+
+_fetch_latest_release() {
+  _flr_repo="${DOCKPILOT_UPDATE_REPO:-lalaio1/dockpilot}"
+  case "$_flr_repo" in
+    *[!A-Za-z0-9_./-]*|*/*/*|/*|*/|'') _flr_repo="lalaio1/dockpilot" ;;
+    */*) ;;
+    *) _flr_repo="lalaio1/dockpilot" ;;
+  esac
+  _flr_url="https://api.github.com/repos/${_flr_repo}/releases/latest"
+  _flr_timeout="${DOCKPILOT_UPDATE_CHECK_TIMEOUT:-3}"
+  case "$_flr_timeout" in
+    ''|*[!0-9]*|0) _flr_timeout=3 ;;
+  esac
+  _flr_body=""
+  if command -v curl >/dev/null 2>&1; then
+    _flr_body=$(run_with_timeout "$_flr_timeout" curl -fsSL \
+      --connect-timeout "$_flr_timeout" --max-time "$_flr_timeout" \
+      -H "Accept: application/vnd.github+json" \
+      -H "User-Agent: dockpilot-cli" \
+      "$_flr_url" 2>/dev/null) || _flr_body=""
+  elif [ -n "$PY_BIN" ]; then
+    _flr_body=$(run_with_timeout "$_flr_timeout" "$PY_BIN" - "$_flr_url" "$_flr_timeout" <<'PY' 2>/dev/null
+import sys
+import urllib.request
+
+url, timeout = sys.argv[1], float(sys.argv[2])
+req = urllib.request.Request(
+    url,
+    headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "dockpilot-cli",
+    },
+)
+with urllib.request.urlopen(req, timeout=timeout) as resp:
+    sys.stdout.write(resp.read(65536).decode("utf-8", "replace"))
+PY
+    ) || _flr_body=""
+  fi
+  if [ -z "$_flr_body" ] || [ -z "$PY_BIN" ]; then
+    return 0
+  fi
+  _flr_tag=$(printf '%s' "$_flr_body" | "$PY_BIN" -c 'import json, sys
+try:
+    data = json.load(sys.stdin)
+    print(str(data.get("tag_name") or data.get("name") or "").strip())
+except Exception:
+    pass' 2>/dev/null) || _flr_tag=""
+  _flr_tag=${_flr_tag#v}
+  _flr_tag=${_flr_tag#V}
+  if _valid_version "$_flr_tag"; then
+    printf '%s' "$_flr_tag"
+  fi
+  return 0
+}
+
+check_update_notification() {
+  if ! _update_check_enabled; then
+    return 0
+  fi
+  if ! ensure_python; then
+    return 0
+  fi
+  _un_current=$(read_version)
+  if ! _valid_version "$_un_current"; then
+    return 0
+  fi
+
+  _un_ttl="${DOCKPILOT_UPDATE_CHECK_TTL:-21600}"
+  case "$_un_ttl" in
+    ''|*[!0-9]*|0) _un_ttl=21600 ;;
+  esac
+  _un_now=$(date +%s 2>/dev/null || printf '0')
+  case "$_un_now" in ''|*[!0-9]*) _un_now=0 ;; esac
+
+  _un_cached_epoch=""
+  _un_cached_latest=""
+  if [ -r "$UPDATE_CACHE_FILE" ]; then
+    _un_cached_epoch=$(sed -n '1p' "$UPDATE_CACHE_FILE" 2>/dev/null | tr -d '\r\n ')
+    _un_cached_latest=$(sed -n '2p' "$UPDATE_CACHE_FILE" 2>/dev/null | tr -d '\r\n')
+    case "$_un_cached_epoch" in ''|*[!0-9]*) _un_cached_epoch="" ;; esac
+    if ! _valid_version "$_un_cached_latest"; then
+      _un_cached_latest=""
+    fi
+  fi
+
+  _un_latest=""
+  _un_fresh=no
+  if [ -n "$_un_cached_epoch" ] && [ -n "$_un_cached_latest" ] && [ "$_un_now" -gt 0 ] \
+      && [ "$_un_now" -ge "$_un_cached_epoch" ] \
+      && [ $((_un_now - _un_cached_epoch)) -lt "$_un_ttl" ]; then
+    _un_latest="$_un_cached_latest"
+    _un_fresh=yes
+  fi
+
+  if [ "$_un_fresh" = no ]; then
+    _un_latest=$(_fetch_latest_release)
+    if _valid_version "$_un_latest"; then
+      _un_tmp=""
+      if command -v mktemp >/dev/null 2>&1; then
+        _un_tmp=$(mktemp "${UPDATE_CACHE_FILE}.tmp.XXXXXX" 2>/dev/null) || _un_tmp=""
+      fi
+      if [ -z "$_un_tmp" ]; then
+        _un_tmp="${UPDATE_CACHE_FILE}.tmp.$$"
+        (umask 077; : > "$_un_tmp" 2>/dev/null) || _un_tmp=""
+      fi
+      if [ -n "$_un_tmp" ] && printf '%s\n%s\n' "$_un_now" "$_un_latest" > "$_un_tmp" 2>/dev/null; then
+        mv -f "$_un_tmp" "$UPDATE_CACHE_FILE" 2>/dev/null || rm -f "$_un_tmp" 2>/dev/null || true
+      else
+        [ -z "$_un_tmp" ] || rm -f "$_un_tmp" 2>/dev/null || true
+      fi
+    else
+      _un_latest="$_un_cached_latest"
+    fi
+  fi
+
+  if [ -n "$_un_latest" ] && _valid_version "$_un_latest" && _version_gt "$_un_latest" "$_un_current"; then
+    printf 'DockPilot: nova versão disponível: v%s (atual v%s). Atualize com: dockpilot update\n' \
+      "$_un_latest" "$_un_current" >&2
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Auto-update e atualização manual
+# ---------------------------------------------------------------------------
+maybe_auto_update() {
+  if ! auto_update_enabled; then
+    return 0
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! git -C "$DOCKPILOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    return 0
+  fi
+  _mau_dirty=$(git -C "$DOCKPILOT_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)
+  if [ -n "$_mau_dirty" ]; then
+    warn "alterações locais detectadas; auto-update ignorado (use 'dockpilot update' após resolver)."
+    return 0
+  fi
+  _mau_old=$(git -C "$DOCKPILOT_DIR" rev-parse HEAD 2>/dev/null || true)
+  if [ -z "$_mau_old" ]; then
+    return 0
+  fi
+  _mau_timeout=$(_git_timeout)
+  if ! run_git "$_mau_timeout" fetch --quiet --prune origin >/dev/null 2>&1; then
+    return 0
+  fi
+  _mau_upstream=$(git -C "$DOCKPILOT_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+  if [ -z "$_mau_upstream" ]; then
+    _mau_branch=$(git -C "$DOCKPILOT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    if [ -n "$_mau_branch" ] \
+        && git -C "$DOCKPILOT_DIR" rev-parse --verify --quiet "refs/remotes/origin/$_mau_branch" >/dev/null 2>&1; then
+      _mau_upstream="origin/$_mau_branch"
+    fi
+  fi
+  if [ -z "$_mau_upstream" ]; then
+    return 0
+  fi
+  _mau_behind=$(git -C "$DOCKPILOT_DIR" rev-list --count "HEAD..$_mau_upstream" 2>/dev/null || printf '0')
+  case "$_mau_behind" in ''|*[!0-9]*) _mau_behind=0 ;; esac
+  if [ "$_mau_behind" -le 0 ]; then
+    return 0
+  fi
+  if ! run_git "$_mau_timeout" merge --ff-only --quiet -- "$_mau_upstream" >/dev/null 2>&1; then
+    warn "não foi possível aplicar auto-update (fast-forward); continuando com a versão atual."
+    return 0
+  fi
+  _mau_new=$(git -C "$DOCKPILOT_DIR" rev-parse HEAD 2>/dev/null || true)
+  printf 'dockpilot: atualizado automaticamente para %s (v%s).\n' \
+    "$(printf '%.12s' "$_mau_new")" "$(read_version)"
+  if [ -n "$_mau_new" ] \
+      && ! git -C "$DOCKPILOT_DIR" diff --quiet "$_mau_old" "$_mau_new" -- requirements.txt 2>/dev/null; then
+    printf 'dockpilot: requirements.txt mudou; atualizando dependências...\n'
+    if ! sync_deps; then
+      warn "falha ao atualizar dependências; o DockPilot pode não iniciar corretamente."
+    fi
+  fi
+  return 0
+}
+
+cmd_update() {
+  if ! command -v git >/dev/null 2>&1; then
+    fail "git não encontrado; instale git para usar 'dockpilot update'."
+  fi
+  if ! git -C "$DOCKPILOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    fail "$DOCKPILOT_DIR não é um clone git; atualize manualmente ou reinstale via install.sh."
+  fi
+  _cu_dirty=$(git -C "$DOCKPILOT_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)
+  if [ -n "$_cu_dirty" ]; then
+    fail "há alterações locais não commitadas em $DOCKPILOT_DIR; faça commit/stash antes de atualizar."
+  fi
+  _cu_old=$(git -C "$DOCKPILOT_DIR" rev-parse HEAD 2>/dev/null || true)
+  [ -n "$_cu_old" ] || fail "não foi possível ler o HEAD do repositório."
+  _cu_timeout="${DOCKPILOT_UPDATE_TIMEOUT:-20}"
+  case "$_cu_timeout" in ''|*[!0-9]*|0) _cu_timeout=20 ;; esac
+
+  printf 'dockpilot: verificando atualizações em %s...\n' "$DOCKPILOT_DIR"
+  _cu_upstream=$(git -C "$DOCKPILOT_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
+  if [ -n "$_cu_upstream" ]; then
+    if ! run_git "$_cu_timeout" pull --ff-only --quiet; then
+      printf 'dockpilot: falha ao atualizar (sem conexão ou histórico divergente).\n' >&2
+      return 1
+    fi
+  else
+    _cu_branch=$(git -C "$DOCKPILOT_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    [ -n "$_cu_branch" ] || fail "HEAD destacado sem upstream; não é possível atualizar com fast-forward."
+    if ! run_git "$_cu_timeout" pull --ff-only --quiet -- origin "$_cu_branch"; then
+      printf 'dockpilot: falha ao atualizar (sem conexão ou histórico divergente).\n' >&2
+      return 1
+    fi
+    if ! run_git "$_cu_timeout" fetch --quiet --prune origin >/dev/null 2>&1; then
+      :
+    fi
+  fi
+
+  _cu_new=$(git -C "$DOCKPILOT_DIR" rev-parse HEAD 2>/dev/null || true)
+  if [ "$_cu_old" = "$_cu_new" ]; then
+    printf 'dockpilot: já está atualizado (v%s).\n' "$(read_version)"
+  else
+    printf 'dockpilot: atualizado para %s (v%s).\n' \
+      "$(printf '%.12s' "$_cu_new")" "$(read_version)"
+    if ! git -C "$DOCKPILOT_DIR" diff --quiet "$_cu_old" "$_cu_new" -- requirements.txt 2>/dev/null; then
+      printf 'dockpilot: requirements.txt mudou; atualizando dependências...\n'
+      if ! sync_deps; then
+        printf 'dockpilot: falha ao atualizar dependências.\n' >&2
+        return 1
+      fi
+    elif [ ! -x "$DOCKPILOT_DIR/.venv/bin/python" ]; then
+      printf 'dockpilot: ambiente .venv ausente; preparando dependências...\n'
+      if ! sync_deps; then
+        return 1
+      fi
+    fi
+    printf 'dockpilot: reinicie o DockPilot se ele estiver em execução.\n'
+  fi
+  check_update_notification
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Comandos
+# ---------------------------------------------------------------------------
+cmd_start() {
+  maybe_auto_update
+  check_update_notification
+  if ! ensure_python; then
+    fail "Python >= 3.11 não encontrado. Reinstale com install.sh ou defina DOCKPILOT_PYTHON."
+  fi
+  if [ ! -f "$DOCKPILOT_DIR/run.py" ]; then
+    fail "run.py não encontrado em $DOCKPILOT_DIR; reinstale com install.sh."
+  fi
+  exec "$PY_BIN" "$DOCKPILOT_DIR/run.py" "$@"
+}
+
+cmd_stop() {
+  if ! ensure_python; then
+    fail "Python >= 3.11 não encontrado para encerrar o DockPilot."
+  fi
+  if [ -f "$DOCKPILOT_DIR/run.py" ]; then
+    exec "$PY_BIN" "$DOCKPILOT_DIR/run.py" --stop
+  fi
+  exec "$PY_BIN" "$DOCKPILOT_DIR/app.py" --stop
+}
+
+cmd_status() {
+  _cs_version=$(read_version)
+  _cs_pidfile="${DOCKPILOT_DATA_DIR:-$DOCKPILOT_DIR/data}/dockpilot.pid"
+  _cs_state="parado"
+  if [ -f "$_cs_pidfile" ]; then
+    _cs_pid=""
+    if ensure_python; then
+      _cs_pid=$("$PY_BIN" -c 'import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    print(int(data.get("pid", 0)))
+except Exception:
+    print(0)' "$_cs_pidfile" 2>/dev/null) || _cs_pid=""
+    fi
+    case "$_cs_pid" in ''|*[!0-9]*) _cs_pid="" ;; esac
+    if [ -n "$_cs_pid" ] && [ "$_cs_pid" -gt 0 ] && kill -0 "$_cs_pid" 2>/dev/null; then
+      _cs_state="em execução (PID $_cs_pid)"
+    fi
+  fi
+  printf 'DockPilot v%s\n' "$_cs_version"
+  printf 'Diretório: %s\n' "$DOCKPILOT_DIR"
+  printf 'Instância: %s\n' "$_cs_state"
+  if auto_update_enabled; then
+    _cs_au="ativado"
+  else
+    _cs_au="desativado"
+  fi
+  printf 'Auto-update: %s (%s)\n' "$_cs_au" "$AUTO_UPDATE_FILE"
+  if _update_check_enabled; then
+    printf 'Verificação de releases: ativada\n'
+  else
+    printf 'Verificação de releases: desativada (DOCKPILOT_UPDATE_CHECK)\n'
+  fi
+  check_update_notification
+  return 0
+}
+
+cmd_auto_update() {
+  _ca_arg="${1:-status}"
+  case "$_ca_arg" in
+    on|enable|1|true|yes)
+      printf 'on\n' > "$AUTO_UPDATE_FILE" || fail "não foi possível gravar $AUTO_UPDATE_FILE"
+      printf 'dockpilot: auto-update ativado.\n'
+      ;;
+    off|disable|0|false|no)
+      printf 'off\n' > "$AUTO_UPDATE_FILE" || fail "não foi possível gravar $AUTO_UPDATE_FILE"
+      printf 'dockpilot: auto-update desativado.\n'
+      ;;
+    status)
+      if auto_update_enabled; then
+        printf 'dockpilot: auto-update ativado.\n'
+      else
+        printf 'dockpilot: auto-update desativado.\n'
+      fi
+      ;;
+    *)
+      printf 'Uso: dockpilot auto-update on|off|status\n' >&2
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+case "${1:-}" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+esac
+
+resolve_dir
+
+CMD="${1:-start}"
+case "$CMD" in
+  start)
+    shift || true
+    cmd_start "$@"
+    ;;
+  stop)
+    shift || true
+    cmd_stop "$@"
+    ;;
+  update)
+    shift || true
+    cmd_update "$@"
+    ;;
+  status)
+    shift || true
+    cmd_status "$@"
+    ;;
+  auto-update)
+    shift || true
+    cmd_auto_update "$@"
+    ;;
+  version|--version|-V)
+    printf 'DockPilot v%s\n' "$(read_version)"
+    exit 0
+    ;;
+  -*)
+    cmd_start "$@"
+    ;;
+  help)
+    usage
+    exit 0
+    ;;
+  *)
+    printf 'dockpilot: comando desconhecido: %s\n\n' "$CMD" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

@@ -307,6 +307,7 @@ export async function imagesPage(ctx) {
 
     <section class="images-panel" id="panel-store" role="tabpanel" aria-labelledby="tab-store" tabindex="0" hidden>
       <div class="js-store-alert"></div>
+      <div id="store-stream-panels" class="image-stream-stack"></div>
       <div id="store-hero"></div>
       <div class="store-toolbar">
         <label class="search-box">
@@ -339,6 +340,7 @@ export async function imagesPage(ctx) {
   const localPanel = $("#panel-local");
   const storePanel = $("#panel-store");
   const storeAlertEl = pageEl.querySelector(".js-store-alert");
+  const storeStreamPanelsEl = $("#store-stream-panels");
   const heroEl = $("#store-hero");
   const categoryChipsEl = $("#store-category-chips");
   const storeContentEl = $("#store-content");
@@ -412,6 +414,82 @@ export async function imagesPage(ctx) {
 
   function pullKey(reference) {
     return normalizeRef(reference) || String(reference ?? "").trim();
+  }
+
+  function isStreamUnavailableError(error) {
+    const status = Number(error?.status || 0);
+    return status === 404 || status === 405 || status === 415 || status === 501;
+  }
+
+  function createAbortError() {
+    if (typeof DOMException === "function") {
+      return new DOMException("Operação cancelada.", "AbortError");
+    }
+    const error = new Error("Operação cancelada.");
+    error.name = "AbortError";
+    return error;
+  }
+
+  function createImageStreamPanel(host, { label = "Progresso", onCancel = null } = {}) {
+    if (!host) return null;
+    const panel = document.createElement("div");
+    panel.className = "image-stream-panel";
+    panel.innerHTML = `
+      <div class="image-stream-head">
+        <div class="image-stream-heading">
+          <span class="spinner spinner-sm image-stream-spinner"></span>
+          <strong class="image-stream-label"></strong>
+          <span class="image-stream-status">Iniciando…</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm image-stream-cancel">Cancelar</button>
+      </div>
+      <pre class="image-stream-log" aria-live="polite"></pre>
+    `;
+    host.appendChild(panel);
+    const labelEl = panel.querySelector(".image-stream-label");
+    const statusEl = panel.querySelector(".image-stream-status");
+    const logEl = panel.querySelector(".image-stream-log");
+    const cancelBtn = panel.querySelector(".image-stream-cancel");
+    if (labelEl) labelEl.textContent = label;
+    cancelBtn?.addEventListener("click", () => {
+      if (cancelBtn.disabled) return;
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "Cancelando…";
+      if (statusEl) statusEl.textContent = "Cancelando…";
+      onCancel?.();
+    });
+    return {
+      panel,
+      setStatus(text) {
+        if (statusEl) statusEl.textContent = String(text ?? "");
+      },
+      append(line) {
+        const text = String(line ?? "").replace(/\r/g, "");
+        if (!text || !logEl) return;
+        const current = logEl.textContent || "";
+        const next = current ? `${current}\n${text}` : text;
+        logEl.textContent = next.length > 120000 ? next.slice(next.length - 120000) : next;
+        logEl.scrollTop = logEl.scrollHeight;
+      },
+      finish() {
+        const spinner = panel.querySelector(".image-stream-spinner");
+        if (spinner) spinner.remove();
+        cancelBtn?.remove();
+      },
+      remove() {
+        panel.remove();
+      },
+    };
+  }
+
+  function streamProgressHandler(progressUi, { statusText = "Em execução…", onProgress = null } = {}) {
+    return (event) => {
+      const line = event?.line ?? event?.text ?? "";
+      const text = String(line || "");
+      if (text.trim()) progressUi?.setStatus(statusText);
+      progressUi?.append(text);
+      onProgress?.(event);
+    };
   }
 
   function imageOsInfo(img) {
@@ -998,7 +1076,7 @@ export async function imagesPage(ctx) {
   /* ---------------------------------------------------------------------- */
   /* Pull (compartilhado entre loja, modal de detalhes e modal manual)      */
   /* ---------------------------------------------------------------------- */
-  async function pullStoreImage(reference, { button = null, itemId = "", alertTarget = null, onSuccess = null } = {}) {
+  async function pullStoreImage(reference, { button = null, itemId = "", alertTarget = null, onSuccess = null, progressHost = null } = {}) {
     const ref = String(reference || "").trim();
     if (!ref) return false;
     const key = pullKey(ref);
@@ -1009,19 +1087,70 @@ export async function imagesPage(ctx) {
     showInlineAlert(storeAlertEl, "");
     pullingRefs.add(key);
     if (button) setButtonLoading(button, true, "Baixando…");
+    const controller = new AbortController();
+    const progressUi = createImageStreamPanel(progressHost || storeStreamPanelsEl, {
+      label: `Baixando ${ref}…`,
+      onCancel: () => controller.abort(),
+    });
+    let sawProgress = false;
     let succeeded = false;
+    let cancelled = false;
     let failure = null;
     let result = null;
     try {
-      result = await api.images.pull({ reference: ref, platform: "" });
-      succeeded = true;
+      const payload = { reference: ref, platform: "" };
+      if (typeof api.images.pullStream === "function") {
+        try {
+          result = await api.images.pullStream(payload, {
+            signal: controller.signal,
+            onProgress: streamProgressHandler(progressUi, {
+              statusText: "Baixando…",
+              onProgress: (event) => {
+                if (String(event?.line || "").trim()) sawProgress = true;
+              },
+            }),
+          });
+          succeeded = true;
+        } catch (error) {
+          if (error?.name === "AbortError") throw error;
+          if (!sawProgress && isStreamUnavailableError(error)) {
+            progressUi?.setStatus("Modo compatível…");
+            result = await api.withAbortSignal(controller.signal, async () => {
+              return await api.images.pull({ reference: ref, platform: "" });
+            });
+            if (controller.signal.aborted) throw createAbortError();
+            succeeded = true;
+          } else {
+            throw error;
+          }
+        }
+      } else {
+        result = await api.withAbortSignal(controller.signal, async () => {
+          return await api.images.pull({ reference: ref, platform: "" });
+        });
+        if (controller.signal.aborted) throw createAbortError();
+        succeeded = true;
+      }
     } catch (error) {
-      failure = error;
+      if (error?.name === "AbortError") {
+        cancelled = true;
+      } else {
+        failure = error;
+      }
     } finally {
       pullingRefs.delete(key);
       if (button && button.isConnected) setButtonLoading(button, false);
+      progressUi?.finish();
+      if (succeeded || cancelled) progressUi?.remove();
+      else progressUi?.setStatus("Falhou");
     }
     if (destroyed) return succeeded;
+    if (cancelled) {
+      toast("Download cancelado.", "info", { duration: 2200 });
+      if (itemId) refreshStoreCard(itemId);
+      else if (storeLoaded) renderStore();
+      return false;
+    }
     if (succeeded) {
       toast(result?.message || `Imagem '${ref}' baixada.`, "success");
       try {
@@ -1092,6 +1221,7 @@ export async function imagesPage(ctx) {
       return `
         <div class="modal-stack">
           <div class="js-store-detail-alert"></div>
+          <div class="js-store-detail-progress"></div>
           <div class="store-detail-badges">${badges}</div>
           <p class="store-detail-desc">${esc(item.description)}</p>
           <div class="store-detail-grid">
@@ -1175,6 +1305,7 @@ export async function imagesPage(ctx) {
             button: pullBtn,
             itemId: item.id,
             alertTarget: detailAlert,
+            progressHost: modal.body.querySelector(".js-store-detail-progress"),
             onSuccess: () => {
               if (modal.closed) return;
               renderModal();
@@ -1211,6 +1342,7 @@ export async function imagesPage(ctx) {
             <label for="pull-platform">Plataforma <span class="optional">opcional</span></label>
             <input id="pull-platform" class="input mono" placeholder="ex.: linux/amd64, linux/arm64" autocomplete="off" spellcheck="false">
           </div>
+          <div class="js-pull-progress"></div>
         </div>`,
       footer: `<button type="button" class="btn btn-ghost" data-modal-close>Cancelar</button>
         <button type="button" class="btn btn-primary" id="pull-submit">${icon("download", 15)} Puxar imagem</button>`,
@@ -1237,17 +1369,74 @@ export async function imagesPage(ctx) {
       pullingRefs.add(key);
       modal.setDismissible(false);
       setButtonLoading(submit, true, "Baixando…");
+      const controller = new AbortController();
+      const progressUi = createImageStreamPanel(modal.body.querySelector(".js-pull-progress"), {
+        label: `Baixando ${reference}…`,
+        onCancel: () => controller.abort(),
+      });
+      let sawProgress = false;
+      let succeeded = false;
+      let cancelled = false;
+      let failure = null;
       let res = null;
       try {
-        res = await api.images.pull({ reference, platform: platform.value.trim() });
+        const payload = { reference, platform: platform.value.trim() };
+        if (typeof api.images.pullStream === "function") {
+          try {
+            res = await api.images.pullStream(payload, {
+              signal: controller.signal,
+              onProgress: streamProgressHandler(progressUi, {
+                statusText: "Baixando…",
+                onProgress: (event) => {
+                  if (String(event?.line || "").trim()) sawProgress = true;
+                },
+              }),
+            });
+            succeeded = true;
+          } catch (error) {
+            if (error?.name === "AbortError") throw error;
+            if (!sawProgress && isStreamUnavailableError(error)) {
+              progressUi?.setStatus("Modo compatível…");
+              res = await api.withAbortSignal(controller.signal, async () => {
+                return await api.images.pull({ reference, platform: platform.value.trim() });
+              });
+              if (controller.signal.aborted) throw createAbortError();
+              succeeded = true;
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          res = await api.withAbortSignal(controller.signal, async () => {
+            return await api.images.pull({ reference, platform: platform.value.trim() });
+          });
+          if (controller.signal.aborted) throw createAbortError();
+          succeeded = true;
+        }
       } catch (error) {
-        modal.setDismissible(true);
-        setButtonLoading(submit, false);
-        showInlineAlert(alertBox, error?.message || "Falha ao puxar a imagem.", "error", error?.hint || "");
-        return;
+        if (error?.name === "AbortError") cancelled = true;
+        else failure = error;
       } finally {
         pullingRefs.delete(key);
       }
+      if (cancelled) {
+        modal.setDismissible(true);
+        setButtonLoading(submit, false);
+        progressUi?.finish();
+        progressUi?.remove();
+        showInlineAlert(alertBox, "Download cancelado.", "warning");
+        return;
+      }
+      if (!succeeded) {
+        modal.setDismissible(true);
+        setButtonLoading(submit, false);
+        progressUi?.finish();
+        progressUi?.setStatus("Falhou");
+        showInlineAlert(alertBox, failure?.message || "Falha ao puxar a imagem.", "error", failure?.hint || "");
+        return;
+      }
+      progressUi?.finish();
+      progressUi?.remove();
       modal.close();
       toast(res?.message || `Imagem '${reference}' baixada.`, "success");
       await afterMutation();
@@ -1294,6 +1483,7 @@ export async function imagesPage(ctx) {
             <span class="switch-track"></span>
             <span class="switch-text"><strong>Não usar cache</strong><span>Equivale a <code>--no-cache</code>: todas as camadas são reconstruídas.</span></span>
           </label>
+          <div class="js-build-progress"></div>
         </div>`,
       footer: `<button type="button" class="btn btn-ghost" data-modal-close>Cancelar</button>
         <button type="button" class="btn btn-primary" id="build-submit">${icon("wrench", 15)} Construir imagem</button>`,
@@ -1322,23 +1512,82 @@ export async function imagesPage(ctx) {
       showInlineAlert(alertBox, "");
       modal.setDismissible(false);
       setButtonLoading(submit, true, "Construindo…");
+      const controller = new AbortController();
+      const progressUi = createImageStreamPanel(modal.body.querySelector(".js-build-progress"), {
+        label: `Construindo ${tag}…`,
+        onCancel: () => controller.abort(),
+      });
+      const payload = {
+        tag,
+        context,
+        dockerfile: $m("#build-dockerfile").value.trim(),
+        build_args: buildArgs,
+        no_cache: $m("#build-no-cache").checked,
+        platform: $m("#build-platform").value.trim(),
+      };
+      let sawProgress = false;
+      let succeeded = false;
+      let cancelled = false;
+      let failure = null;
+      let res = null;
       try {
-        const res = await api.images.build({
-          tag,
-          context,
-          dockerfile: $m("#build-dockerfile").value.trim(),
-          build_args: buildArgs,
-          no_cache: $m("#build-no-cache").checked,
-          platform: $m("#build-platform").value.trim(),
-        });
-        modal.close();
-        toast(res.message || `Imagem '${tag}' construída.`, "success");
-        await afterMutation();
+        if (typeof api.images.buildStream === "function") {
+          try {
+            res = await api.images.buildStream(payload, {
+              signal: controller.signal,
+              onProgress: streamProgressHandler(progressUi, {
+                statusText: "Construindo…",
+                onProgress: (event) => {
+                  if (String(event?.line || "").trim()) sawProgress = true;
+                },
+              }),
+            });
+            succeeded = true;
+          } catch (error) {
+            if (error?.name === "AbortError") throw error;
+            if (!sawProgress && isStreamUnavailableError(error)) {
+              progressUi?.setStatus("Modo compatível…");
+              res = await api.withAbortSignal(controller.signal, async () => {
+                return await api.images.build(payload);
+              });
+              if (controller.signal.aborted) throw createAbortError();
+              succeeded = true;
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          res = await api.withAbortSignal(controller.signal, async () => {
+            return await api.images.build(payload);
+          });
+          if (controller.signal.aborted) throw createAbortError();
+          succeeded = true;
+        }
       } catch (error) {
+        if (error?.name === "AbortError") cancelled = true;
+        else failure = error;
+      }
+      if (cancelled) {
         modal.setDismissible(true);
         setButtonLoading(submit, false);
-        showInlineAlert(alertBox, error?.message || "Falha ao construir a imagem.", "error", error?.hint || "");
+        progressUi?.finish();
+        progressUi?.remove();
+        showInlineAlert(alertBox, "Build cancelado.", "warning");
+        return;
       }
+      if (!succeeded) {
+        modal.setDismissible(true);
+        setButtonLoading(submit, false);
+        progressUi?.finish();
+        progressUi?.setStatus("Falhou");
+        showInlineAlert(alertBox, failure?.message || "Falha ao construir a imagem.", "error", failure?.hint || "");
+        return;
+      }
+      progressUi?.finish();
+      progressUi?.remove();
+      modal.close();
+      toast(res?.message || `Imagem '${tag}' construída.`, "success");
+      await afterMutation();
     }
     submit.addEventListener("click", run);
   }

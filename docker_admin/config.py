@@ -4,11 +4,22 @@ import os
 from pathlib import Path
 
 APP_NAME = "DockPilot"
-APP_VERSION = "1.1.0"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 TEMPLATES_DIR = BASE_DIR / "templates"
+
+
+def _read_app_version() -> str:
+    """Lê a versão da raiz do projeto (fonte única de verdade)."""
+    try:
+        value = (BASE_DIR / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        value = ""
+    return value or "0.0.0"
+
+
+APP_VERSION = _read_app_version()
 
 DATA_DIR = Path(os.environ.get("DOCKPILOT_DATA_DIR", str(BASE_DIR / "data"))).expanduser()
 PROFILES_FILE = DATA_DIR / "profiles.json"

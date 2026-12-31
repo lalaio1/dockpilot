@@ -5,6 +5,7 @@ import codecs
 import json
 import logging
 import os
+import re
 import signal
 from typing import Any, AsyncIterator
 
@@ -15,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from .. import config
 from .. import platform_compat as plat
 from ..docker_client import _ensure_name
+from ..docker_helpers import _ANSI_RE, _clean_progress, _translate_error, _truncate
 
 router = APIRouter(prefix="/api", tags=["streams"])
 logger = logging.getLogger("dockpilot.streams")
@@ -330,7 +332,243 @@ async def _stream_docker_events(request: Request) -> AsyncIterator[bytes]:
         await _cleanup_process(proc)
 
 
-def _streaming_response(generator: AsyncIterator[bytes]) -> StreamingResponse:
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+MAX_STREAM_OUTPUT = 256_000
+COMMAND_QUEUE_MAXSIZE = 256
+MAX_COMMAND_LINE_CHARS = 64 * 1024
+MAX_COMMAND_STREAM_CHARS = 8 * 1024 * 1024
+
+
+def _clean_stream_line(raw: str) -> str:
+    text = _ANSI_RE.sub("", raw or "")
+    return text.strip()
+
+
+def _enqueue_end(queue: "asyncio.Queue[tuple[str, str | None]]", name: str) -> None:
+    """Tenta inserir o marcador de fim sem bloquear nem descartar linhas.
+
+    Se a fila estiver cheia, o consumidor detecta o encerramento pelas tasks
+    concluídas (e por ``proc.returncode``) depois de drenar o conteúdo.
+    """
+    try:
+        queue.put_nowait((name, None))
+    except asyncio.QueueFull:
+        pass
+    except Exception:
+        pass
+
+
+async def _emit_command_piece(
+    queue: "asyncio.Queue[tuple[str, str | None]]", name: str, piece: str
+) -> None:
+    line = _clean_stream_line(piece)
+    if line:
+        await queue.put((name, line))
+
+
+async def _pump_command_stream(
+    stream: asyncio.StreamReader | None,
+    name: str,
+    queue: "asyncio.Queue[tuple[str, str | None]]",
+) -> None:
+    if stream is None:
+        _enqueue_end(queue, name)
+        return
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    buffer = ""
+    try:
+        while True:
+            chunk = await stream.read(READ_CHUNK)
+            if not chunk:
+                break
+            buffer += decoder.decode(chunk)
+            while True:
+                match = _LINE_BREAK_RE.search(buffer)
+                if match is not None and match.start() <= MAX_COMMAND_LINE_CHARS:
+                    piece = buffer[: match.start()]
+                    buffer = buffer[match.end() :]
+                    await _emit_command_piece(queue, name, piece)
+                    continue
+                if len(buffer) > MAX_COMMAND_LINE_CHARS:
+                    piece = buffer[:MAX_COMMAND_LINE_CHARS]
+                    buffer = buffer[MAX_COMMAND_LINE_CHARS:]
+                    await _emit_command_piece(queue, name, piece)
+                    continue
+                break
+        buffer += decoder.decode(b"", final=True)
+        while buffer:
+            if len(buffer) > MAX_COMMAND_LINE_CHARS:
+                piece = buffer[:MAX_COMMAND_LINE_CHARS]
+                buffer = buffer[MAX_COMMAND_LINE_CHARS:]
+            else:
+                piece = buffer
+                buffer = ""
+            await _emit_command_piece(queue, name, piece)
+    except (asyncio.CancelledError, OSError, ValueError):
+        pass
+    finally:
+        _enqueue_end(queue, name)
+
+
+async def _stream_command_progress(
+    request: Request,
+    args: list[str],
+    *,
+    success_message: str,
+    output_limit: int = 12_000,
+    timeout: float = 300.0,
+) -> AsyncIterator[bytes]:
+    """Executa um comando Docker e transmite cada linha como evento SSE.
+
+    Emite ``event: progress`` com ``{"line": ..., "stream": "stdout"|"stderr"}``
+    durante a execução e, ao final, ``event: done`` com o resultado ou
+    ``event: error`` com a mensagem de falha.
+    """
+    auth, auth_sid, auth_token = _auth_context(request)
+    loop = asyncio.get_running_loop()
+    revoked = asyncio.Event()
+    listener = None
+    if auth is not None and auth_sid:
+        def _on_revoke(sid: str) -> None:
+            if sid == auth_sid:
+                try:
+                    loop.call_soon_threadsafe(revoked.set)
+                except RuntimeError:
+                    pass
+
+        listener = _on_revoke
+        auth.add_listener(listener)
+
+    proc: asyncio.subprocess.Process | None = None
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        if not _auth_valid(auth, auth_sid, auth_token):
+            yield _sse("error", {"message": "Sessão expirada.", "reason": "auth"})
+            return
+        try:
+            proc = await _start_process(args, merge_stderr=False)
+        except (FileNotFoundError, OSError) as exc:
+            logger.warning("Falha ao iniciar stream do Docker: %s", type(exc).__name__)
+            yield _sse("error", _spawn_error_event(exc))
+            return
+
+        queue: asyncio.Queue[tuple[str, str | None]] = asyncio.Queue(
+            maxsize=COMMAND_QUEUE_MAXSIZE
+        )
+        streams: list[tuple[str, asyncio.StreamReader | None]] = []
+        if proc.stdout is not None:
+            streams.append(("stdout", proc.stdout))
+        if proc.stderr is not None:
+            streams.append(("stderr", proc.stderr))
+        if not streams:
+            streams.append(("stdout", None))
+        for name, stream in streams:
+            tasks.append(asyncio.create_task(_pump_command_stream(stream, name, queue)))
+        active = len(tasks)
+
+        collected: list[str] = []
+        collected_chars = 0
+        output_truncated = False
+        stream_chars = 0
+        now = loop.time()
+        started_at = now
+        last_auth = now
+        last_beat = now
+        ended_reason = "exit"
+
+        while active > 0:
+            now = loop.time()
+            if revoked.is_set() or now - last_auth >= AUTH_RECHECK_INTERVAL:
+                if revoked.is_set() or not _auth_valid(auth, auth_sid, auth_token):
+                    ended_reason = "auth"
+                    break
+                last_auth = now
+            if now - started_at >= timeout:
+                ended_reason = "timeout"
+                break
+            if now - last_beat >= HEARTBEAT_INTERVAL:
+                last_beat = now
+                yield b": ping\n\n"
+            try:
+                stream_name, line = await asyncio.wait_for(queue.get(), timeout=POLL_TIMEOUT)
+            except asyncio.TimeoutError:
+                if proc.returncode is not None and all(task.done() for task in tasks):
+                    break
+                continue
+            if line is None:
+                active -= 1
+                continue
+            last_beat = loop.time()
+            stream_chars += len(line) + 1
+            if stream_chars > MAX_COMMAND_STREAM_CHARS:
+                ended_reason = "limit"
+                break
+            collected.append(line)
+            collected_chars += len(line) + 1
+            while collected_chars > MAX_STREAM_OUTPUT and len(collected) > 1:
+                removed = collected.pop(0)
+                collected_chars -= len(removed) + 1
+                output_truncated = True
+            yield _sse("progress", {"line": line, "stream": stream_name})
+
+        if ended_reason == "exit":
+            try:
+                returncode = await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except Exception:
+                returncode = proc.returncode
+            raw_output = _clean_progress("\n".join(collected))
+            if returncode not in (0, None):
+                err = _translate_error(raw_output, returncode)
+                payload: dict[str, Any] = {"message": err.message, "code": returncode}
+                if err.hint:
+                    payload["hint"] = err.hint
+                yield _sse("error", payload)
+            else:
+                output, truncated = _truncate(raw_output, output_limit, keep="tail")
+                yield _sse(
+                    "done",
+                    {
+                        "ok": True,
+                        "message": success_message,
+                        "output": output,
+                        "truncated": bool(output_truncated or truncated),
+                    },
+                )
+        elif ended_reason == "auth":
+            yield _sse("error", {"message": "Sessão expirada.", "reason": "auth"})
+        elif ended_reason == "timeout":
+            yield _sse(
+                "error",
+                {
+                    "message": "Tempo limite excedido aguardando o Docker.",
+                    "hint": "A operação pode continuar em segundo plano no Docker. Tente novamente ou aumente o tempo limite.",
+                },
+            )
+        elif ended_reason == "limit":
+            yield _sse(
+                "error",
+                {
+                    "message": "A saída do comando excedeu o limite permitido e o stream foi encerrado.",
+                    "hint": "Verifique os logs do Docker para acompanhar o restante da operação.",
+                },
+            )
+    finally:
+        if listener is not None:
+            auth.remove_listener(listener)
+        with anyio.CancelScope(shield=True):
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                try:
+                    await task
+                except BaseException:
+                    pass
+            await _cleanup_process(proc)
+
+
+def _streaming_response(
+    generator: AsyncIterator[bytes], *, background: Any = None
+) -> StreamingResponse:
     return StreamingResponse(
         generator,
         media_type="text/event-stream",
@@ -339,6 +577,7 @@ def _streaming_response(generator: AsyncIterator[bytes]) -> StreamingResponse:
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+        background=background,
     )
 
 

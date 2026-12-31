@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import types
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,14 @@ from fastapi.testclient import TestClient
 
 from docker_admin import config
 from docker_admin.api import system
-from docker_admin.audit import AuditLog, build_entry, describe_action, record_request
+from docker_admin.audit import (
+    AuditLog,
+    build_auth_entry,
+    build_entry,
+    describe_action,
+    record_auth_event,
+    record_request,
+)
 from docker_admin.main import create_app
 from docker_admin.models import AppSettings
 from docker_admin.store import SettingsStore
@@ -266,8 +274,13 @@ def test_audit_records_actor_when_authentication_enabled(isolated, monkeypatch):
         audit_resp = client.get("/api/system/audit")
         assert audit_resp.status_code == 200
         body = audit_resp.json()
-        assert body["total"] == 1
+        assert body["total"] == 2
+        assert body["entries"][0]["action"] == "settings.update"
         assert body["entries"][0]["actor"] == "ana"
+        assert body["entries"][1]["action"] == "auth.login"
+        assert body["entries"][1]["actor"] == "ana"
+        assert body["entries"][1]["status"] == 303
+        assert body["entries"][1]["outcome"] == "success"
         raw = audit_path.read_text(encoding="utf-8")
         assert "senha" not in raw
         assert "ana:senha" not in raw
@@ -283,9 +296,360 @@ def test_audit_records_actor_when_authentication_enabled(isolated, monkeypatch):
             for line in audit_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        assert len(entries) == 2
+        assert len(entries) == 4
+        assert [entry["action"] for entry in entries] == [
+            "auth.login",
+            "settings.update",
+            "auth.logout",
+            "settings.update",
+        ]
+        assert entries[2]["actor"] == "ana"
+        assert entries[2]["status"] == 303
         assert entries[-1]["status"] == 401
         assert entries[-1]["actor"] == ""
+
+
+def test_auth_events_success_failure_logout_without_leaking_secrets(isolated, monkeypatch):
+    store, audit_path = isolated
+    monkeypatch.setenv("DOCKPILOT_AUTH", "ana:SenhaSuperSecreta42")
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        failed = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "SenhaErrada99"},
+            headers={"user-agent": "DockPilot-Test/1.0"},
+            follow_redirects=False,
+        )
+        assert failed.status_code == 303
+        assert failed.headers["location"] == "/login?erro=1"
+
+        login = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "SenhaSuperSecreta42"},
+            headers={
+                "user-agent": "DockPilot-Test/1.0",
+                "authorization": "Bearer segredo-authorization-123",
+            },
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        cookie_header = login.headers["set-cookie"]
+        assert "dockpilot_session=" in cookie_header
+        token = cookie_header.split(";", 1)[0].split("=", 1)[1]
+        sid = token.split(".", 1)[0]
+
+        logout = client.post("/api/auth/logout", follow_redirects=False)
+        assert logout.status_code == 303
+
+    entries = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [entry["action"] for entry in entries] == [
+        "auth.login.failed",
+        "auth.login",
+        "auth.logout",
+    ]
+    failed_entry, login_entry, logout_entry = entries
+    assert failed_entry["actor"] == "ana"
+    assert failed_entry["target"] == "ana"
+    assert failed_entry["status"] == 303
+    assert failed_entry["outcome"] == "error"
+    assert failed_entry["reason"] == "invalid_credentials"
+    assert failed_entry["path"] == "/api/auth/login"
+    assert failed_entry["user_agent"] == "DockPilot-Test/1.0"
+    assert login_entry["actor"] == "ana"
+    assert login_entry["status"] == 303
+    assert login_entry["outcome"] == "success"
+    assert login_entry["path"] == "/api/auth/login"
+    assert logout_entry["actor"] == "ana"
+    assert logout_entry["status"] == 303
+    assert logout_entry["outcome"] == "success"
+    assert logout_entry["path"] == "/api/auth/logout"
+    assert logout_entry["reason"] == "revoked"
+
+    raw = audit_path.read_text(encoding="utf-8")
+    for secret in (
+        "SenhaSuperSecreta42",
+        "SenhaErrada99",
+        token,
+        sid,
+        "dockpilot_session",
+        "segredo-authorization-123",
+    ):
+        assert secret not in raw
+    assert "authorization" not in raw.lower()
+    assert "cookie" not in raw.lower()
+    assert "password" not in raw.lower()
+
+
+def test_auth_events_blocked_by_origin_policy_and_rate_limit(isolated, monkeypatch):
+    store, audit_path = isolated
+    monkeypatch.setenv("DOCKPILOT_AUTH", "ana:senha")
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        cross_origin = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            headers={"origin": "https://evil.example"},
+            follow_redirects=False,
+        )
+        assert cross_origin.status_code == 403
+        assert "set-cookie" not in cross_origin.headers
+
+        for index in range(5):
+            failed = client.post(
+                "/api/auth/login",
+                data={"usuario": "ana", "senha": f"errada-{index}"},
+                follow_redirects=False,
+            )
+            assert failed.status_code == 303
+
+        blocked = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            follow_redirects=False,
+        )
+        assert blocked.status_code == 429
+
+    entries = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    actions = [entry["action"] for entry in entries]
+    assert actions == [
+        "auth.login.blocked",
+        "auth.login.failed",
+        "auth.login.failed",
+        "auth.login.failed",
+        "auth.login.failed",
+        "auth.login.failed",
+        "auth.login.blocked",
+    ]
+    assert entries[0]["status"] == 403
+    assert entries[0]["outcome"] == "error"
+    assert entries[0]["reason"] == "origin_not_allowed"
+    assert entries[0]["path"] == "/api/auth/login"
+    assert all(entry["status"] == 303 for entry in entries[1:6])
+    assert all(entry["outcome"] == "error" for entry in entries[1:6])
+    assert all(entry["reason"] == "invalid_credentials" for entry in entries[1:6])
+    assert entries[-1]["status"] == 429
+    assert entries[-1]["outcome"] == "error"
+    assert entries[-1]["reason"] == "rate_limited"
+    assert entries[-1]["path"] == "/api/auth/login"
+
+    raw = audit_path.read_text(encoding="utf-8")
+    assert "senha" not in raw
+    assert "errada-" not in raw
+
+
+def test_auth_audit_respects_disabled_and_retention(isolated, monkeypatch):
+    store, audit_path = isolated
+    monkeypatch.setenv("DOCKPILOT_AUTH", "ana:senha")
+    store.save(AppSettings(audit_enabled=False))
+    app = create_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        login = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        logout = client.post("/api/auth/logout", follow_redirects=False)
+        assert logout.status_code == 303
+    assert not audit_path.exists()
+
+    store.save(AppSettings(audit_enabled=True, audit_max_entries=2))
+    retained_app = create_app()
+    with TestClient(retained_app, base_url="http://localhost") as client:
+        for _ in range(2):
+            failed = client.post(
+                "/api/auth/login",
+                data={"usuario": "ana", "senha": "errada"},
+                follow_redirects=False,
+            )
+            assert failed.status_code == 303
+        login = client.post(
+            "/api/auth/login",
+            data={"usuario": "ana", "senha": "senha"},
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        logout = client.post("/api/auth/logout", follow_redirects=False)
+        assert logout.status_code == 303
+
+    entries = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [entry["action"] for entry in entries] == ["auth.login", "auth.logout"]
+
+
+def test_record_auth_event_sanitizes_and_write_failure_is_non_fatal(tmp_path):
+    log = AuditLog(tmp_path / "auth-audit.jsonl")
+    assert (
+        record_auth_event(
+            "auth.login.failed",
+            actor="ana",
+            status=303,
+            outcome="error",
+            reason="invalid_credentials",
+            log=log,
+            enabled=False,
+        )
+        is None
+    )
+    assert log.list() == ([], 0)
+
+    entry = record_auth_event(
+        "auth.login.failed",
+        actor="ana\r\nadmin",
+        remote="127.0.0.1\nforjado",
+        target="ana\nadmin",
+        reason="invalid_credentials\r\n",
+        path="/api/auth/login\nignorado",
+        status=303,
+        outcome="error",
+        log=log,
+        enabled=True,
+        max_entries=10,
+    )
+    assert entry is not None
+    assert "\n" not in entry["path"] and "\r" not in entry["path"]
+    assert entry["actor"] == "anaadmin"
+    assert entry["target"] == "anaadmin"
+    assert entry["remote"] == "127.0.0.1forjado"
+    assert entry["reason"] == "invalid_credentials"
+    assert entry["action"] == "auth.login.failed"
+    assert entry["outcome"] == "error"
+    assert entry["status"] == 303
+    assert "body" not in entry and "password" not in entry
+    entries, total = log.list()
+    assert total == 1 and entries[0]["action"] == "auth.login.failed"
+
+    directory = tmp_path / "auth-audit-dir"
+    directory.mkdir()
+    broken = AuditLog(directory)
+    failed_entry = record_auth_event(
+        "auth.login",
+        actor="ana",
+        status=303,
+        outcome="success",
+        log=broken,
+        enabled=True,
+    )
+    assert failed_entry is not None
+    assert failed_entry["action"] == "auth.login"
+
+    built = build_auth_entry(
+        "auth.logout",
+        status=303,
+        outcome="success",
+        actor="ana\nadmin",
+        reason="revoked\n",
+    )
+    assert built["actor"] == "anaadmin"
+    assert built["reason"] == "revoked"
+    assert built["path"] == "/api/auth/logout"
+
+
+def test_describe_action_file_mutations_and_image_streams():
+    assert describe_action("DELETE", "/api/containers/app/files") == (
+        "container.file.delete",
+        "app",
+    )
+    assert describe_action("POST", "/api/containers/app/files/create") == (
+        "container.file.create",
+        "app",
+    )
+    assert describe_action("POST", "/api/containers/app/files/rename") == (
+        "container.file.rename",
+        "app",
+    )
+    assert describe_action("POST", "/api/containers/app/files/move") == (
+        "container.file.move",
+        "app",
+    )
+    assert describe_action("POST", "/api/containers/app/files/delete") == (
+        "container.file.delete",
+        "app",
+    )
+    assert describe_action("POST", "/api/images/pull/stream") == ("image.pull", "images")
+    assert describe_action("POST", "/api/images/build/stream") == ("image.build", "images")
+    assert describe_action("POST", "/api/images/pull") == ("image.pull", "images")
+    assert describe_action("POST", "/api/images/build") == ("image.build", "images")
+
+
+def test_blocked_auth_audit_is_throttled_per_key_and_reason(isolated, monkeypatch):
+    from docker_admin import main as main_module
+
+    store, audit_path = isolated
+    monkeypatch.setenv("DOCKPILOT_AUTH", "ana:senha")
+    app = create_app()
+    assert main_module._should_audit_blocked(app, "203.0.113.5", "rate_limited") is True
+    assert main_module._should_audit_blocked(app, "203.0.113.5", "rate_limited") is False
+    assert (
+        main_module._should_audit_blocked(app, "203.0.113.5", "origin_not_allowed")
+        is True
+    )
+    assert main_module._should_audit_blocked(app, "203.0.113.6", "rate_limited") is True
+
+    with TestClient(app, base_url="http://localhost") as client:
+        for _ in range(2):
+            cross = client.post(
+                "/api/auth/login",
+                data={"usuario": "ana", "senha": "senha"},
+                headers={"origin": "https://evil.example"},
+                follow_redirects=False,
+            )
+            assert cross.status_code == 403
+
+        for index in range(5):
+            failed = client.post(
+                "/api/auth/login",
+                data={"usuario": "ana", "senha": f"errada-{index}"},
+                follow_redirects=False,
+            )
+            assert failed.status_code == 303
+
+        for _ in range(2):
+            blocked = client.post(
+                "/api/auth/login",
+                data={"usuario": "ana", "senha": "senha"},
+                follow_redirects=False,
+            )
+            assert blocked.status_code == 429
+
+    entries = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [entry["action"] for entry in entries] == [
+        "auth.login.blocked",
+        *(["auth.login.failed"] * 5),
+        "auth.login.blocked",
+    ]
+    assert entries[0]["reason"] == "origin_not_allowed"
+    assert entries[-1]["reason"] == "rate_limited"
+
+
+def test_request_remote_trusts_forwarded_header_only_from_loopback():
+    from docker_admin import main as main_module
+
+    def request(peer: str, cf: str | None = None):
+        headers = {"cf-connecting-ip": cf} if cf else {}
+        return types.SimpleNamespace(
+            client=types.SimpleNamespace(host=peer), headers=headers
+        )
+
+    assert main_module._request_remote(request("127.0.0.1", "203.0.113.9")) == "203.0.113.9"
+    assert main_module._request_remote(request("198.51.100.4", "203.0.113.9")) == "198.51.100.4"
+    assert main_module._request_remote(request("127.0.0.1", "não-é-ip")) == "127.0.0.1"
+    assert main_module._request_remote(request("127.0.0.1")) == "127.0.0.1"
 
 
 def test_audit_ui_and_api_markers():
