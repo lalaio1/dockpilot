@@ -11,7 +11,26 @@ DEFAULT_INSTALL_SUBDIR=".local/share/dockpilot"
 DEFAULT_BIN_SUBDIR=".local/bin"
 AUTO_UPDATE_FILE_NAME=".auto-update"
 
+banner() {
+  cat <<'EOF'
+             )_)  )_)  )_)
+            )___))___))___)\
+           )____)____)_____)\\
+         _____|____|____|____\\\__
+---------\                   /---------
+  ^^^^^ ^^^^^^^^^^^^^^^^^^^^^
+    ^^^^      ^^^^     ^^^    ^^
+         ^^^^      ^^^
+
+  DockPilot — Docker sob controle
+  Repositório: https://github.com/lalaio1/dockpilot
+  Contato:     https://t.me/lalaio1
+
+EOF
+}
+
 usage() {
+  banner
   cat <<'EOF'
 Instalador do DockPilot para Linux (instalação user-local, sem root).
 
@@ -181,6 +200,8 @@ execução correspondente ou um ambiente Linux/WSL. Nenhuma alteração foi feit
 EOF
   exit 1
 fi
+
+banner
 
 # ---------------------------------------------------------------------------
 # HOME / diretório de instalação
@@ -639,7 +660,9 @@ if [ -r "$INSTALL_DIR/VERSION" ]; then
 fi
 
 info ""
-info "DockPilot instalado com sucesso!"
+info "============================================================"
+info " DockPilot instalado com sucesso!"
+info "============================================================"
 info "  Versão:        $VERSION_VALUE"
 info "  Diretório:     $INSTALL_DIR"
 info "  Ambiente:      $VENV_DIR"
@@ -673,3 +696,6 @@ info "  Status:     $CMD_HINT status"
 info ""
 info "Dica: para acesso remoto use '$CMD_HINT --tunnel' ou autenticação (--auth-file)."
 info "Por padrão o DockPilot escuta apenas em 127.0.0.1:8765."
+info ""
+info "Repositório: https://github.com/lalaio1/dockpilot"
+info "Contato:     https://t.me/lalaio1"

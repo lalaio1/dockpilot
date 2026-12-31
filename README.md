@@ -16,11 +16,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-1.2.5-e8a33d" alt="Versão 1.2.5">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-1.3.0-e8a33d" alt="Versão 1.3.0">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white" alt="Docker">
-  <img src="https://img.shields.io/badge/testes-678%20passando-brightgreen" alt="678 testes passando">
+  <img src="https://img.shields.io/badge/testes-679%20passando-brightgreen" alt="679 testes passando">
   <img src="https://img.shields.io/badge/Linux%20%7C%20Windows-suportado-555" alt="Linux e Windows">
   <img src="https://img.shields.io/badge/licen%C3%A7a-MIT-blue" alt="Licença MIT">
 </p>
@@ -626,7 +626,7 @@ data/                       # settings.json, profiles.json, audit.jsonl e dockpi
 python3 -m pytest -q
 ```
 
-A suíte (**678 testes**) não precisa do daemon Docker nem de internet: cobre validações
+A suíte (**679 testes**) não precisa do daemon Docker nem de internet: cobre validações
 e endurecimento de modelos, tradução de argumentos, stores, API, autenticação (login,
 cookie/sessão, revogação, logout, redirecionamento, rate-limit, CSRF e WebSocket),
 cabeçalhos/CSP/nonce/limites HTTP, túnel (parsing de URL, confirmação de DNS via DoH com
@@ -647,7 +647,7 @@ preferências de aparência) e:
 - **Monitoramento (10 testes em `tests/test_monitor_enhancements.py`):** enriquecimento puro de métricas com estado/saúde/alerta, preservação de dados e não mutação, detecção de `unhealthy`, healthcheck iniciando, containers reiniciando sem métricas, ordenação canônica de alertas, integração em `/api/system/stats`, tolerância a falha de inventário e marcadores de histórico/sparklines na interface.
 - **Loja de imagens (22 testes em `tests/test_image_store.py`):** catálogo offline (28 itens/87 referências, categorias Windows/Linux/Outros, unicidade), API `GET /api/images/store`, sincronização com imagens locais e marcadores do front-end (modal de detalhes com seleção de versão acessível e carga inicial do contador).
 - **Versão e atualizações (12 testes em `tests/test_version_update.py`):** `VERSION` como fonte única, semver e comparação de releases, cache/erros/desativação e repositório configurável, restrição de URL, endpoint `/api/system/update` com e sem `force`, e marcadores de versão/notificação na interface.
-- **Instalador, auto-update e releases (58 testes em `tests/test_install_release.py`):** sintaxe e comportamento do `install.sh` (Linux, sem root, flags, PATH, `.auto-update`, `HOME` ausente e reparo de `.venv`), wrapper `dockpilot` (start/stop/update/status/version, execução sem argumentos em `sh`/`bash`, fast-forward, árvore suja, timeout, aviso de nova versão, reparo de `.venv`, remote upstream e validação de semver), `bump_version.py` (Conventional Commits, breaking, notas, stdin/arquivo e `existing_tag`) e validação dos workflows de CI e auto-release (permissões, tag, GitHub Release, `--initial-release`, rerun e loop de commits).
+- **Instalador, auto-update e releases (59 testes em `tests/test_install_release.py`):** sintaxe e comportamento do `install.sh` (Linux, sem root, flags, PATH, banner ASCII com links de contato/repositório, `.auto-update`, `HOME` ausente e reparo de `.venv`), wrapper `dockpilot` (start/stop/update/status/version, execução sem argumentos em `sh`/`bash`, fast-forward, árvore suja, timeout, aviso de nova versão, reparo de `.venv`, remote upstream e validação de semver), `bump_version.py` (Conventional Commits, breaking, notas, stdin/arquivo e `existing_tag`) e validação dos workflows de CI e auto-release (permissões, tag, GitHub Release, `--initial-release`, rerun e loop de commits).
 - **Túnel e prontidão DNS (38 testes em `tests/test_tunnel.py`, mais 9 em `tests/test_tunnel_security.py`):** parsing de hostname/URL, respostas DoH (A/CNAME/AAAA), NXDOMAIN seguido de sucesso, respostas inválidas, falhas de rede e fallback para o resolvedor do sistema, callbacks `on_ready`/`on_ready_timeout`, timeout, interrupção por `stop()` e isolamento de exceções; o fluxo CLI com `cloudflared` falso usa `DOCKPILOT_TUNNEL_DNS_CHECK=0` para não depender de rede.
 
 Testes end-to-end (Chromium/Playwright) também foram executados com um Docker simulado,

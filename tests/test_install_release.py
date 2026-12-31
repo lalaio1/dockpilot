@@ -134,6 +134,9 @@ def test_install_script_flags_and_features():
     assert "--require-hashes" in text
     assert "requirements.txt" in text
     assert "https://github.com/lalaio1/dockpilot.git" in text
+    assert "https://github.com/lalaio1/dockpilot" in text
+    assert "https://t.me/lalaio1" in text
+    assert ")_)  )_)  )_)" in text
     assert "DOCKPILOT_REPO_URL" in text
     assert "DOCKPILOT_HOME" in text
     assert "DOCKPILOT_BRANCH" in text
@@ -237,6 +240,36 @@ def test_install_help_and_os_detection(tmp_path):
 # ---------------------------------------------------------------------------
 # Wrapper em tempo de execução (sem rede)
 # ---------------------------------------------------------------------------
+def test_install_banner_ascii_links_in_help_and_success(tmp_path):
+    expected = (
+        ")_)  )_)  )_)",
+        "DockPilot — Docker sob controle",
+        "https://github.com/lalaio1/dockpilot",
+        "https://t.me/lalaio1",
+    )
+    result = _run(["bash", str(INSTALL_SH), "--help"])
+    assert result.returncode == 0, result.stderr
+    for needle in expected:
+        assert needle in result.stdout, f"banner ausente no --help: {needle!r}"
+
+    install_dir = _make_fake_install(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env(HOME=str(home), PYTHON=sys.executable)
+    result = _run(
+        [
+            "bash", str(INSTALL_SH), "--yes", "--no-path", "--no-auto-update",
+            "--dir", str(install_dir),
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "DockPilot instalado com sucesso!" in result.stdout
+    for needle in expected:
+        assert needle in result.stdout, f"banner ausente na instalação: {needle!r}"
+
+
 def test_wrapper_help_version_status_without_network(tmp_path):
     env = _clean_env(
         DOCKPILOT_UPDATE_CHECK="0",
