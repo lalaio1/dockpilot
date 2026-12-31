@@ -588,6 +588,7 @@ def test_ci_workflow():
         assert "npm test" in frontend_runs
 
         assert "e2e" in jobs
+        assert jobs["e2e"].get("runs-on") == "ubuntu-24.04"
         e2e_steps = [step for step in jobs["e2e"]["steps"] if isinstance(step, dict)]
         e2e_uses = "\n".join(str(step.get("uses", "")) for step in e2e_steps)
         e2e_runs = "\n".join(str(step.get("run", "")) for step in e2e_steps)
