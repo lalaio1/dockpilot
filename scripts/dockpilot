@@ -661,23 +661,23 @@ resolve_dir
 CMD="${1:-start}"
 case "$CMD" in
   start)
-    shift || true
+    if [ "$#" -gt 0 ]; then shift; fi
     cmd_start "$@"
     ;;
   stop)
-    shift || true
+    if [ "$#" -gt 0 ]; then shift; fi
     cmd_stop "$@"
     ;;
   update)
-    shift || true
+    if [ "$#" -gt 0 ]; then shift; fi
     cmd_update "$@"
     ;;
   status)
-    shift || true
+    if [ "$#" -gt 0 ]; then shift; fi
     cmd_status "$@"
     ;;
   auto-update)
-    shift || true
+    if [ "$#" -gt 0 ]; then shift; fi
     cmd_auto_update "$@"
     ;;
   version|--version|-V)

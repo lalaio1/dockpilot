@@ -1432,3 +1432,34 @@ def test_wrapper_auto_update_uses_tracking_upstream_remote(tmp_path):
     assert "atualizado automaticamente" in result.stdout
     assert (work / "VERSION").read_text(encoding="utf-8").strip() == "1.3.0"
     assert "RUN:" in result.stdout
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_wrapper_without_command_defaults_to_start(tmp_path, shell):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "app.py").write_text("print('app')\n", encoding="utf-8")
+    (work / "run.py").write_text("print('run')\n", encoding="utf-8")
+    (work / "requirements.txt").write_text("fastapi==0.1\n", encoding="utf-8")
+    (work / "VERSION").write_text("1.2.3\n", encoding="utf-8")
+    venv_bin = work / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_python = venv_bin / "python"
+    fake_python.write_text(
+        "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n", encoding="utf-8"
+    )
+    fake_python.chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env(
+        DOCKPILOT_DIR=str(work),
+        DOCKPILOT_AUTO_UPDATE="0",
+        DOCKPILOT_UPDATE_CHECK="0",
+        HOME=str(home),
+    )
+
+    result = _run([shell, str(WRAPPER)], cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stderr
+    assert "can't shift" not in result.stderr
+    assert "ARGS:" in result.stdout
+    assert "run.py" in result.stdout
