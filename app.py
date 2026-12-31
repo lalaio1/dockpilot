@@ -521,9 +521,16 @@ def _is_loopback_host(host: str) -> bool:
     if text == "localhost":
         return True
     try:
-        return ipaddress.ip_address(text).is_loopback
+        address = ipaddress.ip_address(text)
     except ValueError:
         return False
+    # Versões recentes do CPython passaram a considerar endereços IPv4
+    # mapeados em IPv6 (ex.: ::ffff:127.0.0.1) como loopback. Mantemos a
+    # classificação conservadora: apenas endereços loopback literais são
+    # aceitos sem autenticação, independentemente da versão do Python.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return False
+    return address.is_loopback
 
 
 def _load_auth_file(raw_path: str) -> str:
